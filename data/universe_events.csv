@@ -1,0 +1,3 @@
+
+symbol,canonical_symbol,event_type,effective_date,policy,source,notes
+MATICUSDT,POLUSDT,migration,2024-09-10,manual_review_required,,Example only: verify pair-specific migration dates and exchange history
