@@ -17,6 +17,8 @@ npb2-download = "npb2.downloader:main"
 npb2-validate = "npb2.data_validator:main"
 npb2-backtest = "npb2.cli_backtest:main"
 npb2-signal = "npb2.daily_signal:main"
+npb2-dual-backtest = "npb2.dual_backtest:main"
+npb2-dual-signal = "npb2.dual_signal:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
