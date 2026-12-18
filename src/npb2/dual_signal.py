@@ -1,4 +1,7 @@
 from __future__ import annotations
+import urllib.request
+import statistics
+import json
 
 import argparse
 import csv
@@ -55,6 +58,58 @@ DUAL_LEDGER_COLUMNS = [
 ]
 
 
+WALLEX_MARKETS_URL = "https://api.wallex.ir/v1/markets"
+NOBITEX_USDT_OB_URL = "https://apiv2.nobitex.ir/v3/orderbook/USDTIRT"
+
+
+def _normalize_to_toman(raw_price: float) -> float:
+    """Convert Rial (IRR, ~2,935,000) to Toman (~293,500) automatically."""
+    if raw_price <= 0:
+        raise ValueError("Non-positive USDT/IRT price")
+    return raw_price / 10.0 if raw_price > 1_000_000.0 else raw_price
+
+
+def fetch_usdt_toman_rate(timeout: int = 8) -> float | None:
+    """Read-only public fetch of live USDT/Toman median (Wallex + Nobitex).
+
+    Uses a direct connection (no VPN proxy) and never raises on network failure
+    so Toman lookup issues cannot block daily BTC/PAXG signals.
+    """
+    rates: list[float] = []
+    # Bypass system/VPN proxy for domestic public endpoints
+    direct_opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}))
+
+    # Source 1: Wallex public markets (USDTTMN in Toman)
+    try:
+        req = urllib.request.Request(
+            WALLEX_MARKETS_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
+        )
+        with direct_opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        val = float(data["result"]["symbols"]["USDTTMN"]["stats"]["lastPrice"])
+        rates.append(_normalize_to_toman(val))
+    except Exception:
+        pass
+
+    # Source 2: Nobitex public orderbook (USDTIRT in Rial -> divided by 10)
+    try:
+        req = urllib.request.Request(
+            NOBITEX_USDT_OB_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
+        )
+        with direct_opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("lastTradePrice"):
+            val = float(data["lastTradePrice"])
+        else:
+            val = (float(data["bids"][0][0]) + float(data["asks"][0][0])) / 2.0
+        rates.append(_normalize_to_toman(val))
+    except Exception:
+        pass
+
+    return round(statistics.median(rates), 0) if rates else None
+
+
 def _rename_action(action: str, ticker: str) -> str:
     return action.replace("BTC", ticker.upper())
 
@@ -75,7 +130,8 @@ def compute_dual_snapshot(
 ) -> dict:
     """Evaluate BTC and PAXG independently on shared total equity (spot-only, <=100%)."""
     if btc_max_weight + paxg_max_weight > 1.0 + 1e-9:
-        raise ValueError("btc_max_weight + paxg_max_weight must not exceed 1.0 (spot only).")
+        raise ValueError(
+            "btc_max_weight + paxg_max_weight must not exceed 1.0 (spot only).")
 
     btc_snap = compute_signal_snapshot(
         df=btc_df,
@@ -170,7 +226,8 @@ def format_dual_telegram(dual: dict, toman_rate: float | None = None) -> str:
         lines.append(f"• Step {idx}: <code>{step}</code>")
     if toman_rate:
         eq_toman = dual["total_equity_usdt"] * toman_rate
-        lines.append(f"• Equity (Toman): <b>{eq_toman:,.0f} T</b> (@ {toman_rate:,.0f})")
+        lines.append(
+            f"• Equity (Toman): <b>{eq_toman:,.0f} T</b> (@ {toman_rate:,.0f})")
     return "\n".join(lines)
 
 
@@ -190,7 +247,8 @@ def append_dual_ledger(
                     return False
 
     b, g = dual["btc"], dual["paxg"]
-    eq_toman = round(dual["total_equity_usdt"] * toman_rate, 0) if toman_rate else ""
+    eq_toman = round(dual["total_equity_usdt"] *
+                     toman_rate, 0) if toman_rate else ""
     row = {
         "run_utc": dual["run_utc"],
         "candle_utc": dual["candle_utc"],
@@ -227,9 +285,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Read-only daily dual-sleeve signal runner: BTCUSDT (60% cap) + PAXGUSDT Gold (40% cap)."
     )
-    parser.add_argument("--equity", type=float, required=True, help="Total portfolio equity in USDT.")
-    parser.add_argument("--btc-value", type=float, default=0.0, help="Current BTC value in USDT.")
-    parser.add_argument("--paxg-value", type=float, default=0.0, help="Current PAXG (Gold) value in USDT.")
+    parser.add_argument("--equity", type=float, required=True,
+                        help="Total portfolio equity in USDT.")
+    parser.add_argument("--btc-value", type=float,
+                        default=0.0, help="Current BTC value in USDT.")
+    parser.add_argument("--paxg-value", type=float, default=0.0,
+                        help="Current PAXG (Gold) value in USDT.")
     parser.add_argument(
         "--profile",
         choices=list(DUAL_PROFILES.keys()),
@@ -240,9 +301,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--paxg-risk-budget", type=float, default=None)
     parser.add_argument("--min-order-usd", type=float, default=10.0)
     parser.add_argument("--toman-rate", type=float, default=None)
+    parser.add_argument(
+        "--auto-toman",
+        action="store_true",
+        help="Automatically fetch live USDT/Toman median if --toman-rate is omitted.",
+    )
     parser.add_argument("--btc-csv", type=Path, default=None)
     parser.add_argument("--paxg-csv", type=Path, default=None)
-    parser.add_argument("--ledger", type=Path, default=Path("data/dry_run_ledger_dual.csv"))
+    parser.add_argument("--ledger", type=Path,
+                        default=Path("data/dry_run_ledger_dual.csv"))
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--no-log", action="store_true")
     parser.add_argument("--telegram", action="store_true")
@@ -282,13 +349,18 @@ def main(argv: list[str] | None = None) -> None:
 
     logged = False
     if not args.no_log:
+        toman_rate = args.toman_rate
+        if toman_rate is None and args.auto_toman:
+            toman_rate = fetch_usdt_toman_rate()
+            
         logged = append_dual_ledger(
-            args.ledger, dual, args.toman_rate, args.notes, force=args.force
+            args.ledger, dual, toman_rate, args.notes, force=args.force
         )
 
     b, g = dual["btc"], dual["paxg"]
     print("=" * 68)
-    print(f" NPB-2 DUAL-SLEEVE SIGNAL [{dual['profile'].upper()}] | Closed Candle: {dual['candle_utc']}")
+    print(
+        f" NPB-2 DUAL-SLEEVE SIGNAL [{dual['profile'].upper()}] | Closed Candle: {dual['candle_utc']}")
     print("=" * 68)
     print(
         f" [1] BTCUSDT   | {'ACTIVE' if b['regime_active'] else 'CASH  '} "
@@ -324,7 +396,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     print("=" * 68)
     if not args.no_log:
-        print(f"Logged to {args.ledger}" if logged else f"Skipped duplicate log for {dual['candle_utc']}")
+        print(
+            f"Logged to {args.ledger}" if logged else f"Skipped duplicate log for {dual['candle_utc']}")
 
     if args.telegram:
         token = os.environ.get("TELEGRAM_BOT_TOKEN")

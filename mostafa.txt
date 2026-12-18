@@ -1,7 +1,6 @@
 daily_signal.py run once a day after 00:05 UTC during dry-run/live operation
 
-npb2-signal --equity 100 --btc-value 0 --profile balanced --toman-rate 291700 --notes "balanced_day1"
-
+npb2-dual-signal --equity 100 --btc-value 0 --paxg-value 0 --profile balanced --auto-toman --telegram
 
 BACKTEST:
 
