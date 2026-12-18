@@ -1,20 +1,22 @@
-
 [build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "npb2-research"
-version = "0.1.0"
-description = "Research-first NPB-2a validator and synthetic tests"
-requires-python = ">=3.11"
-dependencies = ["pandas>=2.1", "numpy>=1.26"]
+version = "0.2.0"
+description = "Research-first NPB-2a validator, downloader, and bar-by-bar portfolio simulator"
+requires-python = ">=3.10"
+dependencies = ["pandas>=2.0", "numpy>=1.26"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.5"]
 
 [project.scripts]
+npb2-download = "npb2.downloader:main"
 npb2-validate = "npb2.data_validator:main"
+npb2-backtest = "npb2.cli_backtest:main"
+npb2-signal = "npb2.daily_signal:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

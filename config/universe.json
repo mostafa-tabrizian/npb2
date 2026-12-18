@@ -1,0 +1,48 @@
+{
+    "disclosure": "Starter public-data universe for Gate 1 kill-switch. NOT survivorship-free.",
+    "periods": {
+        "warmup_start": "2018-06-01",
+        "dev_start": "2019-01-01",
+        "dev_end": "2023-12-31",
+        "oos_start": "2024-01-01",
+        "oos_end": "2025-12-31",
+        "lockbox_start": "2026-01-01",
+        "lockbox_end": "2026-12-31"
+    },
+    "smoke_test": {
+        "symbols": [
+            "BTCUSDT",
+            "ETHUSDT"
+        ],
+        "months": [
+            "2024-12",
+            "2025-01"
+        ]
+    },
+    "starter_universe": {
+        "symbols": [
+            "BTCUSDT",
+            "ETHUSDT",
+            "BNBUSDT",
+            "XRPUSDT",
+            "ADAUSDT",
+            "LTCUSDT",
+            "LINKUSDT",
+            "TRXUSDT",
+            "XLMUSDT",
+            "ATOMUSDT",
+            "SOLUSDT",
+            "DOGEUSDT",
+            "AVAXUSDT",
+            "DOTUSDT",
+            "UNIUSDT",
+            "AAVEUSDT",
+            "NEARUSDT",
+            "SUIUSDT",
+            "MATICUSDT",
+            "POLUSDT",
+            "FTMUSDT",
+            "SUSDT"
+        ]
+    }
+}

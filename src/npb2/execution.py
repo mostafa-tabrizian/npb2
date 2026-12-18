@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -28,6 +27,8 @@ class Position:
     quantity: float
     stop_price: float
     entry_timestamp: str
+    entry_price: float = 0.0
+    symbol: str = ""
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,9 @@ class Fill:
     price: float
     fee: float
     reason: str
+    raw_price: float = 0.0
+    spread_cost: float = 0.0
+    slippage_cost: float = 0.0
 
 
 def stop_fill_price(bar: MarketBar, stop_price: float) -> float | None:
@@ -47,49 +51,98 @@ def stop_fill_price(bar: MarketBar, stop_price: float) -> float | None:
     return None
 
 
-def buy_fill(quantity: float, raw_price: float, fee_rate: float,
-             slippage_rate: float, reason: str = "entry") -> Fill:
+def buy_fill(
+    quantity: float,
+    raw_price: float,
+    fee_rate: float,
+    slippage_rate: float,
+    reason: str = "entry",
+    half_spread_rate: float = 0.0,
+) -> Fill:
     if quantity < 0 or raw_price <= 0:
         raise ValueError("quantity must be non-negative and raw_price positive")
-    price = raw_price * (1 + slippage_rate)
-    return Fill(quantity, price, quantity * price * fee_rate, reason)
+    adverse = half_spread_rate + slippage_rate
+    price = raw_price * (1.0 + adverse)
+    fee = quantity * price * fee_rate
+    spread_cost = quantity * raw_price * half_spread_rate
+    slippage_cost = quantity * raw_price * slippage_rate
+    return Fill(
+        quantity=quantity,
+        price=price,
+        fee=fee,
+        reason=reason,
+        raw_price=raw_price,
+        spread_cost=spread_cost,
+        slippage_cost=slippage_cost,
+    )
 
 
-def sell_fill(quantity: float, raw_price: float, fee_rate: float,
-              slippage_rate: float, reason: str) -> Fill:
+def sell_fill(
+    quantity: float,
+    raw_price: float,
+    fee_rate: float,
+    slippage_rate: float,
+    reason: str,
+    half_spread_rate: float = 0.0,
+) -> Fill:
     if quantity < 0 or raw_price <= 0:
         raise ValueError("quantity must be non-negative and raw_price positive")
-    price = raw_price * (1 - slippage_rate)
-    return Fill(quantity, price, quantity * price * fee_rate, reason)
+    adverse = half_spread_rate + slippage_rate
+    price = raw_price * (1.0 - adverse)
+    fee = quantity * price * fee_rate
+    spread_cost = quantity * raw_price * half_spread_rate
+    slippage_cost = quantity * raw_price * slippage_rate
+    return Fill(
+        quantity=quantity,
+        price=price,
+        fee=fee,
+        reason=reason,
+        raw_price=raw_price,
+        spread_cost=spread_cost,
+        slippage_cost=slippage_cost,
+    )
 
 
 def apply_buy_to_cash(cash: float, fill: Fill) -> float:
     debit = fill.quantity * fill.price + fill.fee
     if debit > cash + 1e-10:
         raise ValueError("insufficient cash including fees")
-    return cash - debit
+    return max(0.0, cash - debit) if abs(cash - debit) <= 1e-10 else cash - debit
 
 
 def apply_sell_to_cash(cash: float, fill: Fill) -> float:
     return cash + fill.quantity * fill.price - fill.fee
 
 
-def process_daily_position(position: Position, decision: DecisionState,
-                           bar: MarketBar, fee_rate: float,
-                           slippage_rate: float) -> Fill | None:
+def process_daily_position(
+    position: Position,
+    decision: DecisionState,
+    bar: MarketBar,
+    fee_rate: float,
+    slippage_rate: float,
+    half_spread_rate: float = 0.0,
+) -> Fill | None:
     # Stop always wins over regime/signal exits on ambiguous daily bars.
     stop = stop_fill_price(bar, position.stop_price)
     if stop is not None:
-        return sell_fill(position.quantity, stop, fee_rate, slippage_rate, "stop")
+        return sell_fill(
+            position.quantity, stop, fee_rate, slippage_rate, "stop", half_spread_rate
+        )
     if not decision.regime_active:
-        return sell_fill(position.quantity, bar.open, fee_rate, slippage_rate, "regime_off")
+        return sell_fill(
+            position.quantity, bar.open, fee_rate, slippage_rate, "regime_off", half_spread_rate
+        )
     if decision.exit_signal:
-        return sell_fill(position.quantity, bar.open, fee_rate, slippage_rate, "signal_exit")
+        return sell_fill(
+            position.quantity, bar.open, fee_rate, slippage_rate, "signal_exit", half_spread_rate
+        )
     return None
 
 
-def validate_bar_inputs(decisions: Mapping[str, DecisionState],
-                        bars: Mapping[str, MarketBar]) -> None:
+def validate_bar_inputs(
+    decisions: Mapping[str, DecisionState],
+    bars: Mapping[str, MarketBar],
+) -> None:
     if set(decisions) != set(bars):
         raise ValueError("Decision state and market tape must cover the same assets")
     for symbol, bar in bars.items():

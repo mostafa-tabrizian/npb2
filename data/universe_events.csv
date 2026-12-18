@@ -1,3 +1,5 @@
-
-symbol,canonical_symbol,event_type,effective_date,policy,source,notes
-MATICUSDT,POLUSDT,migration,2024-09-10,manual_review_required,,Example only: verify pair-specific migration dates and exchange history
+symbol,canonical_symbol,event_type,effective_date,resume_date,policy,source,notes
+MATICUSDT,POLUSDT,migration,2024-09-10,2024-09-13,exit_at_last_open_no_stitch,binance_announcement,1:1 MATIC->POL migration halt (2024-09-10 to 2024-09-13); do not silently stitch
+FTMUSDT,SUSDT,migration,2025-01-13,2025-01-16,exit_at_last_open_no_stitch,binance_announcement,1:1 FTM->S Sonic rebrand halt (2025-01-13 to 2025-01-16); do not silently stitch
+LUNAUSDT,LUNAUSDT,delisting,2022-05-13,,survivorship_bias_disclosure,binance_announcement,Collapsed/delisted in May 2022; document missing coverage if absent from public archive
+FTTUSDT,FTTUSDT,delisting,2022-11-14,,survivorship_bias_disclosure,binance_announcement,Delisted/impaired Nov 2022; document missing coverage if absent from public archive

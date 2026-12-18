@@ -1,0 +1,2 @@
+run_utc,last_closed_candle_utc,close_usdt,ema100_usdt,upper_band_usdt,lower_band_usdt,atr14_usdt,regime_active,target_btc_weight,action,total_equity_usdt,target_btc_notional_usdt,current_btc_notional_usdt,delta_usdt,open_market_usdt_toman,total_equity_toman,notes
+2026-12-17T11:18:39Z,2026-12-16,44038.03,65919.63,67238.03,64601.24,3186.21,0,0.0,HOLD_CASH,10000.0,0.0,0.0,0.0,287600.0,2876000000.0,day1_dry_run

@@ -1,0 +1,17 @@
+{
+  "directory": "data\\raw",
+  "files_found": 0,
+  "files_validated": 0,
+  "file_errors": [],
+  "files": [],
+  "summary": {
+    "rows": 0,
+    "missing_daily_candles": 0,
+    "duplicate_timestamps": 0,
+    "invalid_ohlc_rows": 0,
+    "nonpositive_price_rows": 0,
+    "negative_volume_rows": 0,
+    "null_required_rows": 0
+  },
+  "note": "Structural validation only; not proof of survivorship-free coverage."
+}

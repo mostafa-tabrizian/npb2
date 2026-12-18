@@ -1,0 +1,32 @@
+{
+  "description": "Frozen tiered one-way friction assumptions for NPB-2a (SPEC_FREEZE v1.1). Values in basis points (1 bps = 0.0001).",
+  "tiers": {
+    "tier1": {
+      "symbols": ["BTCUSDT", "ETHUSDT"],
+      "fee_bps": 10.0,
+      "half_spread_bps": 2.0,
+      "slippage_bps": 3.0
+    },
+    "tier2": {
+      "min_median_qvol_usd": 100000000.0,
+      "fee_bps": 10.0,
+      "half_spread_bps": 5.0,
+      "slippage_bps": 10.0
+    },
+    "tier3": {
+      "min_median_qvol_usd": 20000000.0,
+      "fee_bps": 10.0,
+      "half_spread_bps": 10.0,
+      "slippage_bps": 25.0
+    },
+    "fallback": {
+      "note": "Applied only if an already-held asset drops below $20M volume before exit",
+      "fee_bps": 10.0,
+      "half_spread_bps": 20.0,
+      "slippage_bps": 50.0
+    }
+  },
+  "sensitivity": {
+    "spread_slippage_multipliers": [1.0, 1.5, 2.0]
+  }
+}
