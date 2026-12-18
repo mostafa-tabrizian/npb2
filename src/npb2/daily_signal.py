@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
+import sys
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,11 +43,39 @@ LEDGER_COLUMNS = [
 ]
 
 
-def fetch_closed_binance_daily(symbol: str = "BTCUSDT", limit: int = 1000) -> pd.DataFrame:
+def _build_opener(proxy_url: str | None = None) -> urllib.request.OpenerDirector:
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    return urllib.request.build_opener()
+
+
+def _load_dotenv(env_path: Path = Path(".env")) -> None:
+    """Load simple KEY=VALUE lines from local .env without external dependencies."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def fetch_closed_binance_daily(
+    symbol: str = "BTCUSDT",
+    limit: int = 1000,
+    proxy_url: str | None = None,
+) -> pd.DataFrame:
     """Fetch closed daily UTC candles from Binance public API (drops current open candle)."""
     url = BINANCE_KLINES_URL.format(symbol=symbol.upper(), limit=limit)
-    req = urllib.request.Request(url, headers={"User-Agent": "npb2-daily-signal/0.4"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    req = urllib.request.Request(url, headers={"User-Agent": "npb2-daily-signal/0.5"})
+    opener = _build_opener(proxy_url)
+    with opener.open(req, timeout=20) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -88,12 +118,13 @@ def compute_signal_snapshot(
     current_btc_notional_usdt: float = 0.0,
     eval_date_utc: pd.Timestamp | None = None,
 ) -> dict:
-    """Evaluate frozen Path 2 winner: BTC_Trend_RiskMatched_Hyst2 (+/- 2% EMA100)."""
+    """Core strategy math: EMA(100) +/- 2% hysteresis + ATR(14) risk-matched spot sizing."""
     close = df["close"].astype("float64")
     high = df["high"].astype("float64")
     low = df["low"].astype("float64")
     prev_close = close.shift(1)
 
+    # 1. Indicators: Wilder's ATR(14) and EMA(100)
     tr = pd.concat(
         [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
         axis=1,
@@ -101,6 +132,7 @@ def compute_signal_snapshot(
     atr_14 = tr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
     ema_100 = close.ewm(span=100, adjust=False, min_periods=100).mean()
 
+    # 2. Causal +/- 2% hysteresis state machine (walks full history)
     upper_mult = 1.0 + hysteresis_band
     lower_mult = 1.0 - hysteresis_band
     active = False
@@ -124,6 +156,7 @@ def compute_signal_snapshot(
     today_utc = eval_date_utc or pd.Timestamp(datetime.now(timezone.utc).date(), tz="UTC")
     is_monday = today_utc.weekday() == 0
 
+    # 3. Volatility-normalized spot sizing: min(risk_budget / (2.5 * ATR / Close), max_weight)
     stop_pct = (stop_atr_mult * atr_last) / c_last
     raw_weight = total_risk_budget / stop_pct if stop_pct > 0 else 0.0
     target_weight = min(max(raw_weight, 0.0), max_weight) if active else 0.0
@@ -136,7 +169,6 @@ def compute_signal_snapshot(
     skip_reason = ""
 
     if not active:
-        # Full exit always executes regardless of min_order_usd
         action = "REGIME_OFF_EXIT_ALL_BTC" if current_btc_notional_usdt > 1.0 else "HOLD_CASH"
     else:
         if current_btc_notional_usdt <= 1.0:
@@ -184,6 +216,59 @@ def compute_signal_snapshot(
         "current_btc_notional_usdt": round(current_btc_notional_usdt, 2),
         "delta_usdt": round(delta_usdt, 2),
     }
+
+
+def format_telegram_message(snap: dict, toman_rate: float | None = None) -> str:
+    state_icon = "🟢 ACTIVE (RISK-ON)" if snap["regime_active"] else "🟡 CASH (RISK-OFF)"
+    lines = [
+        f"<b>NPB-2 Daily Signal</b> ({snap['last_closed_candle_utc']})",
+        f"Profile: <code>{snap['profile'].upper()}</code> (RB={snap['risk_budget']:.2f}, Cap={snap['max_weight']*100:.0f}%)",
+        "",
+        f"• <b>BTC Close:</b> ${snap['close_usdt']:,.2f}",
+        f"• <b>EMA(100):</b> ${snap['ema100_usdt']:,.2f}",
+        f"• <b>Bands (+/-2%):</b> ${snap['lower_band_usdt']:,.2f} — ${snap['upper_band_usdt']:,.2f}",
+        f"• <b>ATR(14):</b> ${snap['atr14_usdt']:,.2f} ({snap['atr_pct']:.2f}%)",
+        "",
+        f"• <b>Regime:</b> {state_icon}",
+        f"• <b>Action:</b> <code>{snap['action']}</code>",
+        f"• <b>Target BTC:</b> {snap['target_btc_weight']*100:.2f}% (${snap['target_btc_notional_usdt']:,.2f} / ${snap['total_equity_usdt']:,.2f})",
+        f"• <b>Current BTC:</b> {snap['current_btc_weight']*100:.2f}% (${snap['current_btc_notional_usdt']:,.2f})",
+        f"• <b>Order Delta:</b> <b>${snap['delta_usdt']:+,.2f} USDT</b>",
+    ]
+    if snap.get("skip_reason"):
+        lines.append(f"• <b>Guard:</b> {snap['skip_reason']}")
+    if toman_rate:
+        eq_toman = snap["total_equity_usdt"] * toman_rate
+        lines.append(f"• <b>Equity (Toman):</b> {eq_toman:,.0f} T (@ {toman_rate:,.0f})")
+    return "\n".join(lines)
+
+
+def send_telegram_notification(
+    text: str,
+    bot_token: str,
+    chat_id: str,
+    proxy_url: str | None = None,
+) -> dict:
+    """Send HTML-formatted notification via Telegram Bot API sendMessage."""
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "npb2-daily-signal/0.5"},
+        method="POST",
+    )
+    opener = _build_opener(proxy_url)
+    with opener.open(req, timeout=20) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+    return result
 
 
 def append_dry_run_ledger(
@@ -236,8 +321,9 @@ def append_dry_run_ledger(
 
 
 def main(argv: list[str] | None = None) -> None:
+    _load_dotenv()
     parser = argparse.ArgumentParser(
-        description="Read-only daily signal check for BTC_Trend_RiskMatched_Hyst2 (+/- 2% EMA100)."
+        description="Read-only daily signal check + Telegram alert for BTC_Trend_RiskMatched_Hyst2."
     )
     parser.add_argument("--equity", type=float, required=True, help="Total portfolio equity in USDT.")
     parser.add_argument(
@@ -252,52 +338,38 @@ def main(argv: list[str] | None = None) -> None:
         default="balanced",
         help="Spot risk preset: defensive (0.02/60%%), balanced (0.04/60%%), aggressive (0.06/80%%).",
     )
-    parser.add_argument(
-        "--risk-budget",
-        type=float,
-        default=None,
-        help="Optional manual override for total ATR risk budget.",
-    )
-    parser.add_argument(
-        "--max-weight",
-        type=float,
-        default=None,
-        help="Optional manual override for max BTC spot weight cap.",
-    )
-    parser.add_argument(
-        "--min-order-usd",
-        type=float,
-        default=10.0,
-        help="Skip Monday trims/adds smaller than this USD amount (default: 10.0).",
-    )
-    parser.add_argument(
-        "--toman-rate",
-        type=float,
-        default=None,
-        help="Optional current open-market USDT/Toman rate for dual-currency ledger tracking.",
-    )
-    parser.add_argument(
-        "--local-csv",
-        type=Path,
-        default=None,
-        help="Optional local BTCUSDT.csv instead of fetching live Binance public klines.",
-    )
-    parser.add_argument(
-        "--ledger",
-        type=Path,
-        default=Path("data/dry_run_ledger_v2.csv"),
-        help="Path to append daily dry-run signal log.",
-    )
-    parser.add_argument("--force", action="store_true", help="Log even if candle date already exists.")
-    parser.add_argument("--no-log", action="store_true", help="Do not append to ledger CSV.")
+    parser.add_argument("--risk-budget", type=float, default=None)
+    parser.add_argument("--max-weight", type=float, default=None)
+    parser.add_argument("--min-order-usd", type=float, default=10.0)
+    parser.add_argument("--toman-rate", type=float, default=None)
+    parser.add_argument("--local-csv", type=Path, default=None)
+    parser.add_argument("--ledger", type=Path, default=Path("data/dry_run_ledger_v2.csv"))
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--no-log", action="store_true")
     parser.add_argument("--notes", type=str, default="")
+    parser.add_argument(
+        "--telegram",
+        action="store_true",
+        help="Send signal card to Telegram using TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=None,
+        help="Optional HTTP/HTTPS proxy URL (e.g., http://127.0.0.1:10809) or set NPB2_PROXY.",
+    )
     args = parser.parse_args(argv)
 
+    proxy_url = args.proxy or os.environ.get("NPB2_PROXY")
     preset_rb, preset_cap = RISK_PROFILES[args.profile]
     risk_budget = args.risk_budget if args.risk_budget is not None else preset_rb
     max_weight = args.max_weight if args.max_weight is not None else preset_cap
 
-    df = load_local_csv(args.local_csv) if args.local_csv else fetch_closed_binance_daily("BTCUSDT")
+    df = (
+        load_local_csv(args.local_csv)
+        if args.local_csv
+        else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
+    )
     snap = compute_signal_snapshot(
         df=df,
         profile_name=args.profile,
@@ -353,6 +425,23 @@ def main(argv: list[str] | None = None) -> None:
             print(f"Logged to {args.ledger}")
         else:
             print(f"Skipped duplicate log: {snap['last_closed_candle_utc']} already in {args.ledger}")
+
+    if args.telegram:
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            print(
+                "ERROR: --telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env or environment.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        msg = format_telegram_message(snap, args.toman_rate)
+        try:
+            send_telegram_notification(msg, token, chat_id, proxy_url=proxy_url)
+            print("Telegram notification sent.")
+        except Exception as exc:
+            print(f"ERROR sending Telegram notification: {exc}", file=sys.stderr)
+            sys.exit(3)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import pandas as pd
 
 from npb2.costs import CostModel
 from npb2.metrics import PerformanceSummary, format_markdown_table
-from npb2.simulator import load_clean_symbol_dir, run_benchmark_suite
+from npb2.simulator import StrategyConfig, load_clean_symbol_dir, run_benchmark_suite
 
 
 def _gate_verdict(base_results: dict) -> str:
@@ -21,7 +21,8 @@ def _gate_verdict(base_results: dict) -> str:
     beats_rm_calmar = npb.calmar > rm.calmar
     beats_vt_calmar = npb.calmar > vt.calmar
     beats_m1_calmar = npb.calmar > m1.calmar
-    dd_acceptable = npb.max_drawdown <= max(rm.max_drawdown, vt.max_drawdown) * 1.15
+    dd_acceptable = npb.max_drawdown <= max(
+        rm.max_drawdown, vt.max_drawdown) * 1.15
 
     lines = [
         "## Gate 1 Diagnostic — Altcoin Rotation vs. BTC Core (Base 1.0x Friction)",
@@ -48,7 +49,8 @@ def _path2_lockbox_verdict(base_results: dict) -> str:
     v2 = base_results["BTC_Trend_RiskMatched_Hyst2"].summary
 
     beats_calmar = v2.calmar > v1.calmar
-    trade_cut_pct = (1.0 - (v2.trade_count / v1.trade_count)) * 100.0 if v1.trade_count > 0 else 0.0
+    trade_cut_pct = (1.0 - (v2.trade_count / v1.trade_count)
+                     ) * 100.0 if v1.trade_count > 0 else 0.0
     dd_delta_pp = (v2.max_drawdown - v1.max_drawdown) * 100.0
     cuts_churn_safely = (
         v1.trade_count > 0
@@ -82,9 +84,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run NPB-2a frozen benchmark suite with lockbox discipline."
     )
-    parser.add_argument("--data-dir", type=Path, default=Path("data/processed/symbols"))
-    parser.add_argument("--universe-config", type=Path, default=Path("config/universe.json"))
-    parser.add_argument("--costs-config", type=Path, default=Path("config/costs.json"))
+    parser.add_argument("--data-dir", type=Path,
+                        default=Path("data/processed/symbols"))
+    parser.add_argument("--universe-config", type=Path,
+                        default=Path("config/universe.json"))
+    parser.add_argument("--costs-config", type=Path,
+                        default=Path("config/costs.json"))
     parser.add_argument(
         "--split",
         choices=["dev", "oos", "lockbox"],
@@ -97,6 +102,8 @@ def main(argv: list[str] | None = None) -> None:
         help="Required explicit confirmation to access the 2026 lockbox split.",
     )
     parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--risk-budget", type=float, default=0.02)
+    parser.add_argument("--max-weight", type=float, default=0.60)
     parser.add_argument("--output-dir", type=Path, default=Path("results"))
     args = parser.parse_args(argv)
 
@@ -114,7 +121,8 @@ def main(argv: list[str] | None = None) -> None:
     end_date = periods[f"{args.split}_end"]
 
     ccfg = json.loads(args.costs_config.read_text(encoding="utf-8"))
-    multipliers = [float(x) for x in ccfg["sensitivity"]["spread_slippage_multipliers"]]
+    multipliers = [float(x) for x in ccfg["sensitivity"]
+                   ["spread_slippage_multipliers"]]
     base_cost = CostModel.from_json(args.costs_config, stress_multiplier=1.0)
 
     symbol_ohlcv = load_clean_symbol_dir(args.data_dir)
@@ -122,28 +130,37 @@ def main(argv: list[str] | None = None) -> None:
     base_results = None
 
     for mult in multipliers:
+        cfg = StrategyConfig(
+            risk_per_position=args.risk_budget / 4.0,
+            risk_matched_max_weight=args.max_weight,
+        )
+
         res = run_benchmark_suite(
             symbol_ohlcv=symbol_ohlcv,
             start_date=start_date,
             end_date=end_date,
             cost_model=base_cost.with_stress(mult),
+            cfg=cfg,
             initial_capital=args.initial_capital,
             split_name=args.split,
         )
+
         if abs(mult - 1.0) < 1e-9:
             base_results = res
         all_summaries.extend(r.summary for r in res.values())
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     summary_df = pd.DataFrame([s.to_dict() for s in all_summaries])
-    summary_df.to_csv(args.output_dir / f"{args.split}_comparison.csv", index=False)
+    summary_df.to_csv(args.output_dir /
+                      f"{args.split}_comparison.csv", index=False)
     (args.output_dir / f"{args.split}_comparison.json").write_text(
         json.dumps([s.to_dict() for s in all_summaries], indent=2), encoding="utf-8"
     )
 
     if base_results is not None:
         eq_curves = pd.DataFrame(
-            {name: res.equity_curve["equity"] for name, res in base_results.items()}
+            {name: res.equity_curve["equity"]
+                for name, res in base_results.items()}
         )
         eq_curves.to_csv(args.output_dir / f"{args.split}_equity_curves.csv")
         trade_frames = []
@@ -157,7 +174,8 @@ def main(argv: list[str] | None = None) -> None:
                 args.output_dir / f"{args.split}_trades.csv", index=False
             )
 
-    base_summaries = [s for s in all_summaries if abs(s.stress_multiplier - 1.0) < 1e-9]
+    base_summaries = [s for s in all_summaries if abs(
+        s.stress_multiplier - 1.0) < 1e-9]
     stress_summaries = [
         s for s in all_summaries
         if s.strategy in {
