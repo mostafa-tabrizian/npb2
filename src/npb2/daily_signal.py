@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import os
 import sys
@@ -20,6 +21,9 @@ RISK_PROFILES: dict[str, tuple[float, float]] = {
     "balanced": (0.04, 0.60),    # ~18% MaxDD, ~22.7% hist CAGR (recommended)
     "aggressive": (0.06, 0.80),  # ~27% MaxDD, ~33.0% hist CAGR
 }
+DUST_USD = 5.0  # assumed exchange min notional; confirm via exchangeInfo
+
+
 LEDGER_COLUMNS = [
     "run_utc",
     "last_closed_candle_utc",
@@ -46,7 +50,8 @@ LEDGER_COLUMNS = [
 def _build_opener(proxy_url: str | None = None) -> urllib.request.OpenerDirector:
     if proxy_url:
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            urllib.request.ProxyHandler(
+                {"http": proxy_url, "https": proxy_url})
         )
     return urllib.request.build_opener()
 
@@ -55,7 +60,7 @@ def _load_dotenv(env_path: Path = Path(".env")) -> None:
     """Load simple KEY=VALUE lines from local .env without external dependencies."""
     if not env_path.exists():
         return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -73,7 +78,8 @@ def fetch_closed_binance_daily(
 ) -> pd.DataFrame:
     """Fetch closed daily UTC candles from Binance public API (drops current open candle)."""
     url = BINANCE_KLINES_URL.format(symbol=symbol.upper(), limit=limit)
-    req = urllib.request.Request(url, headers={"User-Agent": "npb2-daily-signal/0.5"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "npb2-daily-signal/0.5"})
     opener = _build_opener(proxy_url)
     with opener.open(req, timeout=20) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
@@ -95,8 +101,17 @@ def fetch_closed_binance_daily(
             "quote_asset_volume": float(item[7]),
         })
     if len(rows) < 120:
-        raise ValueError(f"Expected >= 120 closed daily candles, got {len(rows)}")
+        raise ValueError(
+            f"Expected >= 120 closed daily candles, got {len(rows)}")
     return pd.DataFrame(rows).sort_values("open_utc").set_index("open_utc")
+
+
+def assert_fresh(df: pd.DataFrame, symbol: str) -> None:
+    expected = pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=1)
+    if df.index[-1] != expected:
+        raise RuntimeError(
+            f"{symbol}: last closed candle {df.index[-1]:%Y-%m-%d}, expected {expected:%Y-%m-%d}"
+        )
 
 
 def load_local_csv(path: Path) -> pd.DataFrame:
@@ -153,7 +168,8 @@ def compute_signal_snapshot(
     upper_band = e_last * upper_mult
     lower_band = e_last * lower_mult
 
-    today_utc = eval_date_utc or pd.Timestamp(datetime.now(timezone.utc).date(), tz="UTC")
+    today_utc = eval_date_utc or pd.Timestamp(
+        datetime.now(timezone.utc).date(), tz="UTC")
     is_monday = today_utc.weekday() == 0
 
     # 3. Volatility-normalized spot sizing: min(risk_budget / (2.5 * ATR / Close), max_weight)
@@ -169,9 +185,14 @@ def compute_signal_snapshot(
     skip_reason = ""
 
     if not active:
-        action = "REGIME_OFF_EXIT_ALL_BTC" if current_btc_notional_usdt > 1.0 else "HOLD_CASH"
+        if current_btc_notional_usdt >= DUST_USD:
+            action = "REGIME_OFF_EXIT_ALL_BTC"
+        else:  # unsellable dust: never emit an order for it
+            action = "HOLD_CASH"
+            target_notional = current_btc_notional_usdt
+            delta_usdt = 0.0
     else:
-        if current_btc_notional_usdt <= 1.0:
+        if current_btc_notional_usdt < DUST_USD:
             if target_notional >= min_order_usd:
                 action = "ENTER_BTC_NEW_REGIME"
             else:
@@ -236,10 +257,11 @@ def format_telegram_message(snap: dict, toman_rate: float | None = None) -> str:
         f"• <b>Order Delta:</b> <b>${snap['delta_usdt']:+,.2f} USDT</b>",
     ]
     if snap.get("skip_reason"):
-        lines.append(f"• <b>Guard:</b> {snap['skip_reason']}")
+        lines.append(f"• <b>Guard:</b> {html.escape(snap['skip_reason'])}")
     if toman_rate:
         eq_toman = snap["total_equity_usdt"] * toman_rate
-        lines.append(f"• <b>Equity (Toman):</b> {eq_toman:,.0f} T (@ {toman_rate:,.0f})")
+        lines.append(
+            f"• <b>Equity (Toman):</b> {eq_toman:,.0f} T (@ {toman_rate:,.0f})")
     return "\n".join(lines)
 
 
@@ -260,7 +282,8 @@ def send_telegram_notification(
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "npb2-daily-signal/0.5"},
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "npb2-daily-signal/0.5"},
         method="POST",
     )
     opener = _build_opener(proxy_url)
@@ -289,8 +312,10 @@ def append_dry_run_ledger(
                 if existing.get("last_closed_candle_utc") == snap["last_closed_candle_utc"]:
                     return False
 
-    combined_notes = "; ".join(x for x in (notes.strip(), snap.get("skip_reason", "")) if x)
-    eq_toman = round(snap["total_equity_usdt"] * toman_rate, 0) if toman_rate else ""
+    combined_notes = "; ".join(x for x in (
+        notes.strip(), snap.get("skip_reason", "")) if x)
+    eq_toman = round(snap["total_equity_usdt"] *
+                     toman_rate, 0) if toman_rate else ""
     row = {
         "run_utc": snap["run_utc"],
         "last_closed_candle_utc": snap["last_closed_candle_utc"],
@@ -325,7 +350,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Read-only daily signal check + Telegram alert for BTC_Trend_RiskMatched_Hyst2."
     )
-    parser.add_argument("--equity", type=float, required=True, help="Total portfolio equity in USDT.")
+    parser.add_argument("--equity", type=float, required=True,
+                        help="Total portfolio equity in USDT.")
     parser.add_argument(
         "--btc-value",
         type=float,
@@ -343,7 +369,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--min-order-usd", type=float, default=10.0)
     parser.add_argument("--toman-rate", type=float, default=None)
     parser.add_argument("--local-csv", type=Path, default=None)
-    parser.add_argument("--ledger", type=Path, default=Path("data/dry_run_ledger_v2.csv"))
+    parser.add_argument("--ledger", type=Path,
+                        default=Path("data/dry_run_ledger_v2.csv"))
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--no-log", action="store_true")
     parser.add_argument("--notes", type=str, default="")
@@ -370,6 +397,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.local_csv
         else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
     )
+
+    if not args.local_csv:
+        assert_fresh(df, "BTCUSDT")
+
     snap = compute_signal_snapshot(
         df=df,
         profile_name=args.profile,
@@ -399,7 +430,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f" EMA(100)       : ${snap['ema100_usdt']:,.2f}")
     print(f" +2% Entry Band : ${snap['upper_band_usdt']:,.2f}")
     print(f" -2% Exit Band  : ${snap['lower_band_usdt']:,.2f}")
-    print(f" ATR(14)        : ${snap['atr14_usdt']:,.2f} ({snap['atr_pct']:.2f}%)")
+    print(
+        f" ATR(14)        : ${snap['atr14_usdt']:,.2f} ({snap['atr_pct']:.2f}%)")
     print("-" * 64)
     print(f" Regime State   : {state_str}")
     print(f" Action Today   : >>> {snap['action']} <<<")
@@ -424,7 +456,8 @@ def main(argv: list[str] | None = None) -> None:
         if logged:
             print(f"Logged to {args.ledger}")
         else:
-            print(f"Skipped duplicate log: {snap['last_closed_candle_utc']} already in {args.ledger}")
+            print(
+                f"Skipped duplicate log: {snap['last_closed_candle_utc']} already in {args.ledger}")
 
     if args.telegram:
         token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -437,10 +470,12 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(2)
         msg = format_telegram_message(snap, args.toman_rate)
         try:
-            send_telegram_notification(msg, token, chat_id, proxy_url=proxy_url)
+            send_telegram_notification(
+                msg, token, chat_id, proxy_url=proxy_url)
             print("Telegram notification sent.")
         except Exception as exc:
-            print(f"ERROR sending Telegram notification: {exc}", file=sys.stderr)
+            print(
+                f"ERROR sending Telegram notification: {exc}", file=sys.stderr)
             sys.exit(3)
 
 

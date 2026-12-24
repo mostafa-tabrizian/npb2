@@ -1,4 +1,5 @@
 from __future__ import annotations
+import html
 import urllib.request
 import statistics
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from npb2.daily_signal import (
     _load_dotenv,
+    assert_fresh,
     compute_signal_snapshot,
     fetch_closed_binance_daily,
     load_local_csv,
@@ -133,6 +135,13 @@ def compute_dual_snapshot(
         raise ValueError(
             "btc_max_weight + paxg_max_weight must not exceed 1.0 (spot only).")
 
+    values = (total_equity_usdt, current_btc_usdt, current_paxg_usdt)
+    if not all(0.0 <= v < float("inf") for v in values) or total_equity_usdt <= 0:
+        raise ValueError(f"Invalid equity/position inputs: {values}")
+    if current_btc_usdt + current_paxg_usdt > total_equity_usdt * 1.005:
+        raise ValueError(
+            "Positions exceed total equity (equity must include cash).")
+
     btc_snap = compute_signal_snapshot(
         df=btc_df,
         profile_name=profile_name,
@@ -158,6 +167,29 @@ def compute_dual_snapshot(
         eval_date_utc=eval_date_utc,
     )
     paxg_snap["action"] = _rename_action(paxg_snap["action"], "PAXG")
+
+    # Buys are limited to settled cash plus today's sells, as in the backtest
+    sleeves = (btc_snap, paxg_snap)
+    cash = max(0.0, total_equity_usdt - current_btc_usdt - current_paxg_usdt)
+    cash += sum(-s["delta_usdt"] *
+                0.995 for s in sleeves if s["delta_usdt"] < 0)
+    for s in sleeves:
+        want = s["delta_usdt"]
+        if want <= 0:
+            continue
+        got = min(want, int(cash * 0.993 * 100) / 100)  # fee/slippage headroom
+        if got < min_order_usd:
+            got = 0.0
+        if got < want:
+            s["skip_reason"] = f"cash limit: wanted ${want:.2f}, ordering ${got:.2f}"
+            s["target_btc_notional_usdt"] = round(
+                s["current_btc_notional_usdt"] + got, 2)
+            s["target_btc_weight"] = round(
+                s["target_btc_notional_usdt"] / total_equity_usdt, 4)
+            s["delta_usdt"] = got
+            if got == 0.0:
+                s["action"] = "SKIP_INSUFFICIENT_CASH"
+        cash -= got
 
     target_btc_usd = btc_snap["target_btc_notional_usdt"]
     target_paxg_usd = paxg_snap["target_btc_notional_usdt"]
@@ -222,12 +254,23 @@ def format_dual_telegram(dual: dict, toman_rate: float | None = None) -> str:
         f"• Invested: <b>{dual['total_target_invested_pct']*100:.1f}%</b> "
         f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: <b>${dual['target_cash_usdt']:,.2f}</b>",
     ]
+
     for idx, step in enumerate(dual["execution_steps"], start=1):
-        lines.append(f"• Step {idx}: <code>{step}</code>")
+        lines.append(f"• Step {idx}: <code>{html.escape(step)}</code>")
+
+    guards = [
+        f"{label}: {html.escape(str(snap['skip_reason']))}"
+        for label, snap in (("BTC", b), ("PAXG", g))
+        if snap.get("skip_reason")
+    ]
+    if guards:
+        lines.append(f"• Guard: {' | '.join(guards)}")
+
     if toman_rate:
         eq_toman = dual["total_equity_usdt"] * toman_rate
         lines.append(
-            f"• Equity (Toman): <b>{eq_toman:,.0f} T</b> (@ {toman_rate:,.0f})")
+            f"• Equity (Toman): <b>{eq_toman:,.0f} T</b> (@ {toman_rate:,.0f})"
+        )
     return "\n".join(lines)
 
 
@@ -270,7 +313,9 @@ def append_dual_ledger(
         "target_cash_usdt": dual["target_cash_usdt"],
         "open_market_usdt_toman": toman_rate if toman_rate is not None else "",
         "total_equity_toman": eq_toman,
-        "notes": notes.strip(),
+        "notes": "; ".join(
+            x for x in (notes.strip(), b["skip_reason"], g["skip_reason"]) if x
+        ),
     }
     with ledger_path.open("a", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=DUAL_LEDGER_COLUMNS)
@@ -333,6 +378,11 @@ def main(argv: list[str] | None = None) -> None:
         else fetch_closed_binance_daily("PAXGUSDT", proxy_url=proxy_url)
     )
 
+    if not args.btc_csv:
+        assert_fresh(btc_df, "BTCUSDT")
+    if not args.paxg_csv:
+        assert_fresh(paxg_df, "PAXGUSDT")
+
     dual = compute_dual_snapshot(
         btc_df=btc_df,
         paxg_df=paxg_df,
@@ -347,14 +397,13 @@ def main(argv: list[str] | None = None) -> None:
         current_paxg_usdt=args.paxg_value,
     )
 
+    if args.toman_rate is None and args.auto_toman:
+        args.toman_rate = fetch_usdt_toman_rate()
+
     logged = False
     if not args.no_log:
-        toman_rate = args.toman_rate
-        if toman_rate is None and args.auto_toman:
-            toman_rate = fetch_usdt_toman_rate()
-            
         logged = append_dual_ledger(
-            args.ledger, dual, toman_rate, args.notes, force=args.force
+            args.ledger, dual, args.toman_rate, args.notes, force=args.force
         )
 
     b, g = dual["btc"], dual["paxg"]
