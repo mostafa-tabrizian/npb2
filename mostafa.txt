@@ -1,9 +1,0 @@
-daily_signal.py run once a day after 00:05 UTC during dry-run/live operation
-
-npb2-dual-signal --equity 100 --btc-value 0 --paxg-value 0 --profile balanced --auto-toman --telegram
-
-BACKTEST:
-
-npb2-backtest --split dev --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04
-npb2-backtest --split oos --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04
-npb2-backtest --split lockbox --unlock-lockbox-i-accept-final-test --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04

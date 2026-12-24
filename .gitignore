@@ -12,3 +12,5 @@ data/processed/*
 !data/processed/.gitkeep
 results
 .env
+npb2_code_bundle
+*.zip

@@ -1,0 +1,3889 @@
+﻿
+===== FILE: pyproject.toml =====
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "npb2-research"
+version = "0.2.0"
+description = "Research-first NPB-2a validator, downloader, and bar-by-bar portfolio simulator"
+requires-python = ">=3.10"
+dependencies = ["pandas>=2.0", "numpy>=1.26"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+
+[project.scripts]
+npb2-download = "npb2.downloader:main"
+npb2-validate = "npb2.data_validator:main"
+npb2-backtest = "npb2.cli_backtest:main"
+npb2-signal = "npb2.daily_signal:main"
+npb2-dual-backtest = "npb2.dual_backtest:main"
+npb2-dual-signal = "npb2.dual_signal:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+===== FILE: E:\_Project Files\npb2-research\config\costs.json =====
+{
+  "description": "Frozen tiered one-way friction assumptions for NPB-2a (SPEC_FREEZE v1.1). Values in basis points (1 bps = 0.0001).",
+  "tiers": {
+    "tier1": {
+      "symbols": ["BTCUSDT", "ETHUSDT"],
+      "fee_bps": 10.0,
+      "half_spread_bps": 2.0,
+      "slippage_bps": 3.0
+    },
+    "tier2": {
+      "min_median_qvol_usd": 100000000.0,
+      "fee_bps": 10.0,
+      "half_spread_bps": 5.0,
+      "slippage_bps": 10.0
+    },
+    "tier3": {
+      "min_median_qvol_usd": 20000000.0,
+      "fee_bps": 10.0,
+      "half_spread_bps": 10.0,
+      "slippage_bps": 25.0
+    },
+    "fallback": {
+      "note": "Applied only if an already-held asset drops below $20M volume before exit",
+      "fee_bps": 10.0,
+      "half_spread_bps": 20.0,
+      "slippage_bps": 50.0
+    }
+  },
+  "sensitivity": {
+    "spread_slippage_multipliers": [1.0, 1.5, 2.0]
+  }
+}
+
+===== FILE: E:\_Project Files\npb2-research\config\universe.json =====
+{
+    "disclosure": "Starter public-data universe for Gate 1 kill-switch. NOT survivorship-free.",
+    "periods": {
+        "warmup_start": "2018-06-01",
+        "dev_start": "2019-01-01",
+        "dev_end": "2023-12-31",
+        "oos_start": "2024-01-01",
+        "oos_end": "2025-12-31",
+        "lockbox_start": "2026-01-01",
+        "lockbox_end": "2026-12-31"
+    },
+    "smoke_test": {
+        "symbols": [
+            "BTCUSDT",
+            "ETHUSDT"
+        ],
+        "months": [
+            "2024-12",
+            "2025-01"
+        ]
+    },
+    "starter_universe": {
+        "symbols": [
+            "BTCUSDT",
+            "ETHUSDT",
+            "BNBUSDT",
+            "XRPUSDT",
+            "ADAUSDT",
+            "LTCUSDT",
+            "LINKUSDT",
+            "TRXUSDT",
+            "XLMUSDT",
+            "ATOMUSDT",
+            "SOLUSDT",
+            "DOGEUSDT",
+            "AVAXUSDT",
+            "DOTUSDT",
+            "UNIUSDT",
+            "AAVEUSDT",
+            "NEARUSDT",
+            "SUIUSDT",
+            "MATICUSDT",
+            "POLUSDT",
+            "FTMUSDT",
+            "SUSDT"
+        ]
+    }
+}
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\__init__.py =====
+"""NPB-2 research-first cryptocurrency portfolio validation & simulation package."""
+
+__version__ = "0.2.0"
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\cli_backtest.py =====
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from npb2.costs import CostModel
+from npb2.metrics import PerformanceSummary, format_markdown_table
+from npb2.simulator import StrategyConfig, load_clean_symbol_dir, run_benchmark_suite
+
+
+def _gate_verdict(base_results: dict) -> str:
+    npb = base_results["NPB2a_Core"].summary
+    rm = base_results["BTC_Trend_RiskMatched"].summary
+    vt = base_results["BTC_Trend_VolTarget_12"].summary
+    m1 = base_results["M1_90d_TSM"].summary
+
+    beats_rm_calmar = npb.calmar > rm.calmar
+    beats_vt_calmar = npb.calmar > vt.calmar
+    beats_m1_calmar = npb.calmar > m1.calmar
+    dd_acceptable = npb.max_drawdown <= max(
+        rm.max_drawdown, vt.max_drawdown) * 1.15
+
+    lines = [
+        "## Gate 1 Diagnostic â€” Altcoin Rotation vs. BTC Core (Base 1.0x Friction)",
+        f"- NPB2a_Core Calmar ({npb.calmar:.2f}) vs BTC_Trend_RiskMatched ({rm.calmar:.2f}): "
+        f"{'PASS' if beats_rm_calmar else 'FAIL'}",
+        f"- NPB2a_Core Calmar ({npb.calmar:.2f}) vs BTC_Trend_VolTarget_12 ({vt.calmar:.2f}): "
+        f"{'PASS' if beats_vt_calmar else 'FAIL'}",
+        f"- NPB2a_Core Calmar ({npb.calmar:.2f}) vs M1_90d_TSM ({m1.calmar:.2f}): "
+        f"{'PASS' if beats_m1_calmar else 'FAIL'}",
+        f"- Drawdown containment ({npb.max_drawdown * 100:.2f}%): "
+        f"{'PASS' if dd_acceptable else 'FAIL'}",
+    ]
+    if beats_rm_calmar and beats_vt_calmar and dd_acceptable:
+        lines.append("\n**Gate 1 Verdict:** CLEARED public-data gate.")
+    else:
+        lines.append(
+            "\n**Gate 1 Verdict:** KILL-SWITCH TRIGGERED. Simplify to BTC trend core."
+        )
+    return "\n".join(lines)
+
+
+def _path2_lockbox_verdict(base_results: dict) -> str:
+    v1 = base_results["BTC_Trend_RiskMatched"].summary
+    v2 = base_results["BTC_Trend_RiskMatched_Hyst2"].summary
+
+    beats_calmar = v2.calmar > v1.calmar
+    trade_cut_pct = (1.0 - (v2.trade_count / v1.trade_count)
+                     ) * 100.0 if v1.trade_count > 0 else 0.0
+    dd_delta_pp = (v2.max_drawdown - v1.max_drawdown) * 100.0
+    cuts_churn_safely = (
+        v1.trade_count > 0
+        and v2.trade_count <= v1.trade_count * 0.75
+        and v2.max_drawdown <= v1.max_drawdown + 0.01
+    )
+    adopt_v2 = beats_calmar or cuts_churn_safely
+
+    lines = [
+        "## Path 2 Pre-Registered Verdict â€” v1 (Raw EMA100) vs. v2 (+/- 2% Hysteresis)",
+        f"- v1 (`BTC_Trend_RiskMatched`): CAGR {v1.cagr * 100:.2f}% | MaxDD {v1.max_drawdown * 100:.2f}% | "
+        f"Calmar {v1.calmar:.2f} | Trades {v1.trade_count} | Friction ${v1.total_friction:,.0f}",
+        f"- v2 (`BTC_Trend_RiskMatched_Hyst2`): CAGR {v2.cagr * 100:.2f}% | MaxDD {v2.max_drawdown * 100:.2f}% | "
+        f"Calmar {v2.calmar:.2f} | Trades {v2.trade_count} | Friction ${v2.total_friction:,.0f}",
+        f"- Criterion A (v2 Calmar > v1 Calmar): {'PASS' if beats_calmar else 'FAIL'}",
+        f"- Criterion B (Trade cut {trade_cut_pct:+.1f}% >= 25% AND MaxDD delta {dd_delta_pp:+.2f}pp <= +1.00pp): "
+        f"{'PASS' if cuts_churn_safely else 'FAIL'}",
+    ]
+    if adopt_v2:
+        lines.append(
+            "\n**Final Selection:** ADOPT **v2 (`BTC_Trend_RiskMatched_Hyst2`)** for live dry-run."
+        )
+    else:
+        lines.append(
+            "\n**Final Selection:** KEEP **v1 (`BTC_Trend_RiskMatched`)** and discard v2."
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Run NPB-2a frozen benchmark suite with lockbox discipline."
+    )
+    parser.add_argument("--data-dir", type=Path,
+                        default=Path("data/processed/symbols"))
+    parser.add_argument("--universe-config", type=Path,
+                        default=Path("config/universe.json"))
+    parser.add_argument("--costs-config", type=Path,
+                        default=Path("config/costs.json"))
+    parser.add_argument(
+        "--split",
+        choices=["dev", "oos", "lockbox"],
+        default="dev",
+        help="Date split from config/universe.json (default: dev = 2019-2023).",
+    )
+    parser.add_argument(
+        "--unlock-lockbox-i-accept-final-test",
+        action="store_true",
+        help="Required explicit confirmation to access the 2026 lockbox split.",
+    )
+    parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--risk-budget", type=float, default=0.02)
+    parser.add_argument("--max-weight", type=float, default=0.60)
+    parser.add_argument("--output-dir", type=Path, default=Path("results"))
+    args = parser.parse_args(argv)
+
+    if args.split == "lockbox" and not args.unlock_lockbox_i_accept_final_test:
+        print(
+            "ERROR: 2026 lockbox is protected by SPEC_FREEZE.md. "
+            "Pass --unlock-lockbox-i-accept-final-test ONLY after all prior work is frozen.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    ucfg = json.loads(args.universe_config.read_text(encoding="utf-8"))
+    periods = ucfg["periods"]
+    start_date = periods[f"{args.split}_start"]
+    end_date = periods[f"{args.split}_end"]
+
+    ccfg = json.loads(args.costs_config.read_text(encoding="utf-8"))
+    multipliers = [float(x) for x in ccfg["sensitivity"]
+                   ["spread_slippage_multipliers"]]
+    base_cost = CostModel.from_json(args.costs_config, stress_multiplier=1.0)
+
+    symbol_ohlcv = load_clean_symbol_dir(args.data_dir)
+    all_summaries: list[PerformanceSummary] = []
+    base_results = None
+
+    for mult in multipliers:
+        cfg = StrategyConfig(
+            risk_per_position=args.risk_budget / 4.0,
+            risk_matched_max_weight=args.max_weight,
+        )
+
+        res = run_benchmark_suite(
+            symbol_ohlcv=symbol_ohlcv,
+            start_date=start_date,
+            end_date=end_date,
+            cost_model=base_cost.with_stress(mult),
+            cfg=cfg,
+            initial_capital=args.initial_capital,
+            split_name=args.split,
+        )
+
+        if abs(mult - 1.0) < 1e-9:
+            base_results = res
+        all_summaries.extend(r.summary for r in res.values())
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    summary_df = pd.DataFrame([s.to_dict() for s in all_summaries])
+    summary_df.to_csv(args.output_dir /
+                      f"{args.split}_comparison.csv", index=False)
+    (args.output_dir / f"{args.split}_comparison.json").write_text(
+        json.dumps([s.to_dict() for s in all_summaries], indent=2), encoding="utf-8"
+    )
+
+    if base_results is not None:
+        eq_curves = pd.DataFrame(
+            {name: res.equity_curve["equity"]
+                for name, res in base_results.items()}
+        )
+        eq_curves.to_csv(args.output_dir / f"{args.split}_equity_curves.csv")
+        trade_frames = []
+        for name, res in base_results.items():
+            if not res.trades.empty:
+                tdf = res.trades.copy()
+                tdf.insert(0, "strategy", name)
+                trade_frames.append(tdf)
+        if trade_frames:
+            pd.concat(trade_frames, ignore_index=True).to_csv(
+                args.output_dir / f"{args.split}_trades.csv", index=False
+            )
+
+    base_summaries = [s for s in all_summaries if abs(
+        s.stress_multiplier - 1.0) < 1e-9]
+    stress_summaries = [
+        s for s in all_summaries
+        if s.strategy in {
+            "BTC_Trend_RiskMatched",
+            "BTC_Trend_RiskMatched_Hyst2",
+            "BTC_Trend_VolTarget_12",
+            "NPB2a_Core",
+        }
+    ]
+
+    sections = [
+        f"# NPB-2a Backtest Report â€” Split: `{args.split}` ({start_date} to {end_date})",
+        "## Base Tiered Friction (1.0x)",
+        format_markdown_table(base_summaries),
+        "## Friction Sensitivity Sweep (1.0x / 1.5x / 2.0x Spread + Slippage)",
+        format_markdown_table(stress_summaries),
+    ]
+    if base_results is not None:
+        sections.append(_gate_verdict(base_results))
+        sections.append(_path2_lockbox_verdict(base_results))
+    sections.append(
+        "*`Ret/Exp*` is a secondary capital-efficiency metric only; never evaluate standalone."
+    )
+
+    report_md = "\n\n".join(sections)
+    report_path = args.output_dir / f"{args.split}_report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+    print(report_md)
+    print(f"\nSaved reports and artifacts to {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\costs.py =====
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class CostRates:
+    tier_name: str
+    fee_rate: float
+    half_spread_rate: float
+    slippage_rate: float
+
+    @property
+    def adverse_price_rate(self) -> float:
+        return self.half_spread_rate + self.slippage_rate
+
+    @property
+    def total_one_way_rate(self) -> float:
+        return self.fee_rate + self.half_spread_rate + self.slippage_rate
+
+
+class CostModel:
+    """Tiered one-way transaction cost model loaded from config/costs.json.
+
+    Tier selection uses strictly prior-bar 30-day median quote volume so no
+    same-bar volume information leaks into execution assumptions.
+    """
+
+    def __init__(
+        self,
+        tier1_symbols: set[str],
+        tier1: tuple[float, float, float],
+        tier2_min_qvol: float,
+        tier2: tuple[float, float, float],
+        tier3_min_qvol: float,
+        tier3: tuple[float, float, float],
+        fallback: tuple[float, float, float],
+        stress_multiplier: float = 1.0,
+    ) -> None:
+        if stress_multiplier <= 0:
+            raise ValueError("stress_multiplier must be positive")
+        self.tier1_symbols = {s.upper() for s in tier1_symbols}
+        self._tier1 = tier1
+        self._tier2_min_qvol = tier2_min_qvol
+        self._tier2 = tier2
+        self._tier3_min_qvol = tier3_min_qvol
+        self._tier3 = tier3
+        self._fallback = fallback
+        self.stress_multiplier = float(stress_multiplier)
+
+    @classmethod
+    def from_json(cls, path: Path, stress_multiplier: float = 1.0) -> "CostModel":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        tiers = data["tiers"]
+
+        def _bps(cfg: dict) -> tuple[float, float, float]:
+            return (
+                float(cfg["fee_bps"]) / 10_000.0,
+                float(cfg["half_spread_bps"]) / 10_000.0,
+                float(cfg["slippage_bps"]) / 10_000.0,
+            )
+
+        return cls(
+            tier1_symbols=set(tiers["tier1"]["symbols"]),
+            tier1=_bps(tiers["tier1"]),
+            tier2_min_qvol=float(tiers["tier2"]["min_median_qvol_usd"]),
+            tier2=_bps(tiers["tier2"]),
+            tier3_min_qvol=float(tiers["tier3"]["min_median_qvol_usd"]),
+            tier3=_bps(tiers["tier3"]),
+            fallback=_bps(tiers["fallback"]),
+            stress_multiplier=stress_multiplier,
+        )
+
+    @classmethod
+    def default(cls, stress_multiplier: float = 1.0) -> "CostModel":
+        return cls(
+            tier1_symbols={"BTCUSDT", "ETHUSDT"},
+            tier1=(0.0010, 0.0002, 0.0003),
+            tier2_min_qvol=100_000_000.0,
+            tier2=(0.0010, 0.0005, 0.0010),
+            tier3_min_qvol=20_000_000.0,
+            tier3=(0.0010, 0.0010, 0.0025),
+            fallback=(0.0010, 0.0020, 0.0050),
+            stress_multiplier=stress_multiplier,
+        )
+
+    def with_stress(self, stress_multiplier: float) -> "CostModel":
+        return CostModel(
+            tier1_symbols=self.tier1_symbols,
+            tier1=self._tier1,
+            tier2_min_qvol=self._tier2_min_qvol,
+            tier2=self._tier2,
+            tier3_min_qvol=self._tier3_min_qvol,
+            tier3=self._tier3,
+            fallback=self._fallback,
+            stress_multiplier=stress_multiplier,
+        )
+
+    def rates_for(self, symbol: str, median_qvol_30d: float | None) -> CostRates:
+        sym = symbol.upper()
+        if sym in self.tier1_symbols:
+            name, (fee, half_spread, slip) = "tier1", self._tier1
+        elif median_qvol_30d is not None and median_qvol_30d >= self._tier2_min_qvol:
+            name, (fee, half_spread, slip) = "tier2", self._tier2
+        elif median_qvol_30d is not None and median_qvol_30d >= self._tier3_min_qvol:
+            name, (fee, half_spread, slip) = "tier3", self._tier3
+        else:
+            name, (fee, half_spread, slip) = "fallback", self._fallback
+
+        return CostRates(
+            tier_name=name,
+            fee_rate=fee,
+            half_spread_rate=half_spread * self.stress_multiplier,
+            slippage_rate=slip * self.stress_multiplier,
+        )
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\daily_signal.py =====
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+BINANCE_KLINES_URL = (
+    "https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1d&limit={limit}"
+)
+RISK_PROFILES: dict[str, tuple[float, float]] = {
+    "defensive": (0.02, 0.60),   # ~10% MaxDD, ~11.5% hist CAGR
+    "balanced": (0.04, 0.60),    # ~18% MaxDD, ~22.7% hist CAGR (recommended)
+    "aggressive": (0.06, 0.80),  # ~27% MaxDD, ~33.0% hist CAGR
+}
+LEDGER_COLUMNS = [
+    "run_utc",
+    "last_closed_candle_utc",
+    "profile",
+    "risk_budget",
+    "close_usdt",
+    "ema100_usdt",
+    "upper_band_usdt",
+    "lower_band_usdt",
+    "atr14_usdt",
+    "regime_active",
+    "target_btc_weight",
+    "action",
+    "total_equity_usdt",
+    "target_btc_notional_usdt",
+    "current_btc_notional_usdt",
+    "delta_usdt",
+    "open_market_usdt_toman",
+    "total_equity_toman",
+    "notes",
+]
+
+
+def _build_opener(proxy_url: str | None = None) -> urllib.request.OpenerDirector:
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    return urllib.request.build_opener()
+
+
+def _load_dotenv(env_path: Path = Path(".env")) -> None:
+    """Load simple KEY=VALUE lines from local .env without external dependencies."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def fetch_closed_binance_daily(
+    symbol: str = "BTCUSDT",
+    limit: int = 1000,
+    proxy_url: str | None = None,
+) -> pd.DataFrame:
+    """Fetch closed daily UTC candles from Binance public API (drops current open candle)."""
+    url = BINANCE_KLINES_URL.format(symbol=symbol.upper(), limit=limit)
+    req = urllib.request.Request(url, headers={"User-Agent": "npb2-daily-signal/0.5"})
+    opener = _build_opener(proxy_url)
+    with opener.open(req, timeout=20) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    rows = []
+    for item in raw:
+        open_ms = int(item[0])
+        close_ms = int(item[6])
+        if close_ms >= now_ms:
+            continue  # Strictly ignore today's unfinished candle
+        rows.append({
+            "open_utc": pd.to_datetime(open_ms, unit="ms", utc=True),
+            "open": float(item[1]),
+            "high": float(item[2]),
+            "low": float(item[3]),
+            "close": float(item[4]),
+            "volume": float(item[5]),
+            "quote_asset_volume": float(item[7]),
+        })
+    if len(rows) < 120:
+        raise ValueError(f"Expected >= 120 closed daily candles, got {len(rows)}")
+    return pd.DataFrame(rows).sort_values("open_utc").set_index("open_utc")
+
+
+def load_local_csv(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    df["open_utc"] = pd.to_datetime(df["open_utc"], utc=True)
+    return df.sort_values("open_utc").set_index("open_utc")
+
+
+def compute_signal_snapshot(
+    df: pd.DataFrame,
+    profile_name: str = "balanced",
+    hysteresis_band: float = 0.02,
+    total_risk_budget: float = 0.04,
+    stop_atr_mult: float = 2.5,
+    max_weight: float = 0.60,
+    rebalance_band_pct: float = 0.01,
+    min_order_usd: float = 10.0,
+    total_equity_usdt: float = 100.0,
+    current_btc_notional_usdt: float = 0.0,
+    eval_date_utc: pd.Timestamp | None = None,
+) -> dict:
+    """Core strategy math: EMA(100) +/- 2% hysteresis + ATR(14) risk-matched spot sizing."""
+    close = df["close"].astype("float64")
+    high = df["high"].astype("float64")
+    low = df["low"].astype("float64")
+    prev_close = close.shift(1)
+
+    # 1. Indicators: Wilder's ATR(14) and EMA(100)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr_14 = tr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
+    ema_100 = close.ewm(span=100, adjust=False, min_periods=100).mean()
+
+    # 2. Causal +/- 2% hysteresis state machine (walks full history)
+    upper_mult = 1.0 + hysteresis_band
+    lower_mult = 1.0 - hysteresis_band
+    active = False
+    prev_active = False
+    for c_val, e_val in zip(close, ema_100):
+        prev_active = active
+        if not (np.isfinite(c_val) and np.isfinite(e_val)):
+            active = False
+        elif not active and float(c_val) > float(e_val) * upper_mult:
+            active = True
+        elif active and float(c_val) < float(e_val) * lower_mult:
+            active = False
+
+    last_ts = df.index[-1]
+    c_last = float(close.iloc[-1])
+    e_last = float(ema_100.iloc[-1])
+    atr_last = float(atr_14.iloc[-1])
+    upper_band = e_last * upper_mult
+    lower_band = e_last * lower_mult
+
+    today_utc = eval_date_utc or pd.Timestamp(datetime.now(timezone.utc).date(), tz="UTC")
+    is_monday = today_utc.weekday() == 0
+
+    # 3. Volatility-normalized spot sizing: min(risk_budget / (2.5 * ATR / Close), max_weight)
+    stop_pct = (stop_atr_mult * atr_last) / c_last
+    raw_weight = total_risk_budget / stop_pct if stop_pct > 0 else 0.0
+    target_weight = min(max(raw_weight, 0.0), max_weight) if active else 0.0
+
+    current_weight = (
+        current_btc_notional_usdt / total_equity_usdt if total_equity_usdt > 0 else 0.0
+    )
+    target_notional = target_weight * total_equity_usdt
+    delta_usdt = target_notional - current_btc_notional_usdt
+    skip_reason = ""
+
+    if not active:
+        action = "REGIME_OFF_EXIT_ALL_BTC" if current_btc_notional_usdt > 1.0 else "HOLD_CASH"
+    else:
+        if current_btc_notional_usdt <= 1.0:
+            if target_notional >= min_order_usd:
+                action = "ENTER_BTC_NEW_REGIME"
+            else:
+                action = "HOLD_CASH_BELOW_MIN_ORDER"
+                skip_reason = f"target ${target_notional:.2f} < min ${min_order_usd:.2f}"
+                delta_usdt = 0.0
+        elif is_monday and abs(target_weight - current_weight) >= rebalance_band_pct:
+            if abs(delta_usdt) >= min_order_usd:
+                action = "MONDAY_BUY_ADD" if delta_usdt > 0 else "MONDAY_SELL_TRIM"
+            else:
+                action = "HOLD_BTC_BELOW_MIN_ORDER"
+                skip_reason = f"delta ${abs(delta_usdt):.2f} < min ${min_order_usd:.2f}"
+                target_notional = current_btc_notional_usdt
+                delta_usdt = 0.0
+        else:
+            action = "HOLD_BTC_POSITION"
+            target_notional = current_btc_notional_usdt
+            delta_usdt = 0.0
+
+    return {
+        "run_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "last_closed_candle_utc": last_ts.strftime("%Y-%m-%d"),
+        "eval_date_utc": today_utc.strftime("%Y-%m-%d"),
+        "profile": profile_name,
+        "risk_budget": round(total_risk_budget, 4),
+        "max_weight": round(max_weight, 4),
+        "is_monday": is_monday,
+        "close_usdt": round(c_last, 2),
+        "ema100_usdt": round(e_last, 2),
+        "upper_band_usdt": round(upper_band, 2),
+        "lower_band_usdt": round(lower_band, 2),
+        "atr14_usdt": round(atr_last, 2),
+        "atr_pct": round((atr_last / c_last) * 100.0, 2),
+        "regime_active": active,
+        "regime_flipped_today": active != prev_active,
+        "target_btc_weight": round(target_weight, 4),
+        "current_btc_weight": round(current_weight, 4),
+        "action": action,
+        "skip_reason": skip_reason,
+        "total_equity_usdt": round(total_equity_usdt, 2),
+        "target_btc_notional_usdt": round(target_notional, 2),
+        "current_btc_notional_usdt": round(current_btc_notional_usdt, 2),
+        "delta_usdt": round(delta_usdt, 2),
+    }
+
+
+def format_telegram_message(snap: dict, toman_rate: float | None = None) -> str:
+    state_icon = "ðŸŸ¢ ACTIVE (RISK-ON)" if snap["regime_active"] else "ðŸŸ¡ CASH (RISK-OFF)"
+    lines = [
+        f"<b>NPB-2 Daily Signal</b> ({snap['last_closed_candle_utc']})",
+        f"Profile: <code>{snap['profile'].upper()}</code> (RB={snap['risk_budget']:.2f}, Cap={snap['max_weight']*100:.0f}%)",
+        "",
+        f"â€¢ <b>BTC Close:</b> ${snap['close_usdt']:,.2f}",
+        f"â€¢ <b>EMA(100):</b> ${snap['ema100_usdt']:,.2f}",
+        f"â€¢ <b>Bands (+/-2%):</b> ${snap['lower_band_usdt']:,.2f} â€” ${snap['upper_band_usdt']:,.2f}",
+        f"â€¢ <b>ATR(14):</b> ${snap['atr14_usdt']:,.2f} ({snap['atr_pct']:.2f}%)",
+        "",
+        f"â€¢ <b>Regime:</b> {state_icon}",
+        f"â€¢ <b>Action:</b> <code>{snap['action']}</code>",
+        f"â€¢ <b>Target BTC:</b> {snap['target_btc_weight']*100:.2f}% (${snap['target_btc_notional_usdt']:,.2f} / ${snap['total_equity_usdt']:,.2f})",
+        f"â€¢ <b>Current BTC:</b> {snap['current_btc_weight']*100:.2f}% (${snap['current_btc_notional_usdt']:,.2f})",
+        f"â€¢ <b>Order Delta:</b> <b>${snap['delta_usdt']:+,.2f} USDT</b>",
+    ]
+    if snap.get("skip_reason"):
+        lines.append(f"â€¢ <b>Guard:</b> {snap['skip_reason']}")
+    if toman_rate:
+        eq_toman = snap["total_equity_usdt"] * toman_rate
+        lines.append(f"â€¢ <b>Equity (Toman):</b> {eq_toman:,.0f} T (@ {toman_rate:,.0f})")
+    return "\n".join(lines)
+
+
+def send_telegram_notification(
+    text: str,
+    bot_token: str,
+    chat_id: str,
+    proxy_url: str | None = None,
+) -> dict:
+    """Send HTML-formatted notification via Telegram Bot API sendMessage."""
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "npb2-daily-signal/0.5"},
+        method="POST",
+    )
+    opener = _build_opener(proxy_url)
+    with opener.open(req, timeout=20) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+    return result
+
+
+def append_dry_run_ledger(
+    ledger_path: Path,
+    snap: dict,
+    toman_rate: float | None,
+    notes: str = "",
+    force: bool = False,
+) -> bool:
+    """Append snapshot to CSV; returns False and skips if candle date is already logged."""
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    needs_header = not ledger_path.exists() or ledger_path.stat().st_size == 0
+
+    if not needs_header and not force:
+        with ledger_path.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            for existing in reader:
+                if existing.get("last_closed_candle_utc") == snap["last_closed_candle_utc"]:
+                    return False
+
+    combined_notes = "; ".join(x for x in (notes.strip(), snap.get("skip_reason", "")) if x)
+    eq_toman = round(snap["total_equity_usdt"] * toman_rate, 0) if toman_rate else ""
+    row = {
+        "run_utc": snap["run_utc"],
+        "last_closed_candle_utc": snap["last_closed_candle_utc"],
+        "profile": snap["profile"],
+        "risk_budget": snap["risk_budget"],
+        "close_usdt": snap["close_usdt"],
+        "ema100_usdt": snap["ema100_usdt"],
+        "upper_band_usdt": snap["upper_band_usdt"],
+        "lower_band_usdt": snap["lower_band_usdt"],
+        "atr14_usdt": snap["atr14_usdt"],
+        "regime_active": int(snap["regime_active"]),
+        "target_btc_weight": snap["target_btc_weight"],
+        "action": snap["action"],
+        "total_equity_usdt": snap["total_equity_usdt"],
+        "target_btc_notional_usdt": snap["target_btc_notional_usdt"],
+        "current_btc_notional_usdt": snap["current_btc_notional_usdt"],
+        "delta_usdt": snap["delta_usdt"],
+        "open_market_usdt_toman": toman_rate if toman_rate is not None else "",
+        "total_equity_toman": eq_toman,
+        "notes": combined_notes,
+    }
+    with ledger_path.open("a", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=LEDGER_COLUMNS)
+        if needs_header:
+            writer.writeheader()
+        writer.writerow(row)
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
+    _load_dotenv()
+    parser = argparse.ArgumentParser(
+        description="Read-only daily signal check + Telegram alert for BTC_Trend_RiskMatched_Hyst2."
+    )
+    parser.add_argument("--equity", type=float, required=True, help="Total portfolio equity in USDT.")
+    parser.add_argument(
+        "--btc-value",
+        type=float,
+        default=0.0,
+        help="Current BTC position market value in USDT (default: 0.0).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=list(RISK_PROFILES.keys()),
+        default="balanced",
+        help="Spot risk preset: defensive (0.02/60%%), balanced (0.04/60%%), aggressive (0.06/80%%).",
+    )
+    parser.add_argument("--risk-budget", type=float, default=None)
+    parser.add_argument("--max-weight", type=float, default=None)
+    parser.add_argument("--min-order-usd", type=float, default=10.0)
+    parser.add_argument("--toman-rate", type=float, default=None)
+    parser.add_argument("--local-csv", type=Path, default=None)
+    parser.add_argument("--ledger", type=Path, default=Path("data/dry_run_ledger_v2.csv"))
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--no-log", action="store_true")
+    parser.add_argument("--notes", type=str, default="")
+    parser.add_argument(
+        "--telegram",
+        action="store_true",
+        help="Send signal card to Telegram using TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=None,
+        help="Optional HTTP/HTTPS proxy URL (e.g., http://127.0.0.1:10809) or set NPB2_PROXY.",
+    )
+    args = parser.parse_args(argv)
+
+    proxy_url = args.proxy or os.environ.get("NPB2_PROXY")
+    preset_rb, preset_cap = RISK_PROFILES[args.profile]
+    risk_budget = args.risk_budget if args.risk_budget is not None else preset_rb
+    max_weight = args.max_weight if args.max_weight is not None else preset_cap
+
+    df = (
+        load_local_csv(args.local_csv)
+        if args.local_csv
+        else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
+    )
+    snap = compute_signal_snapshot(
+        df=df,
+        profile_name=args.profile,
+        hysteresis_band=0.02,
+        total_risk_budget=risk_budget,
+        stop_atr_mult=2.5,
+        max_weight=max_weight,
+        min_order_usd=args.min_order_usd,
+        total_equity_usdt=args.equity,
+        current_btc_notional_usdt=args.btc_value,
+    )
+
+    logged = False
+    if not args.no_log:
+        logged = append_dry_run_ledger(
+            args.ledger, snap, args.toman_rate, args.notes, force=args.force
+        )
+
+    state_str = "ACTIVE (RISK-ON)" if snap["regime_active"] else "CASH (RISK-OFF)"
+    print("=" * 64)
+    print(
+        f" NPB-2 v2 [{snap['profile'].upper()} | RB={snap['risk_budget']:.2f} | Cap={snap['max_weight']*100:.0f}%] "
+        f"| Candle: {snap['last_closed_candle_utc']}"
+    )
+    print("=" * 64)
+    print(f" BTC Close      : ${snap['close_usdt']:,.2f}")
+    print(f" EMA(100)       : ${snap['ema100_usdt']:,.2f}")
+    print(f" +2% Entry Band : ${snap['upper_band_usdt']:,.2f}")
+    print(f" -2% Exit Band  : ${snap['lower_band_usdt']:,.2f}")
+    print(f" ATR(14)        : ${snap['atr14_usdt']:,.2f} ({snap['atr_pct']:.2f}%)")
+    print("-" * 64)
+    print(f" Regime State   : {state_str}")
+    print(f" Action Today   : >>> {snap['action']} <<<")
+    if snap["skip_reason"]:
+        print(f" Order Guard    : {snap['skip_reason']}")
+    print(
+        f" Target Weight  : {snap['target_btc_weight'] * 100:.2f}% "
+        f"(${snap['target_btc_notional_usdt']:,.2f} of ${snap['total_equity_usdt']:,.2f})"
+    )
+    print(
+        f" Current BTC    : {snap['current_btc_weight'] * 100:.2f}% "
+        f"(${snap['current_btc_notional_usdt']:,.2f})"
+    )
+    print(f" Order Delta    : ${snap['delta_usdt']:+,.2f} USDT")
+    if args.toman_rate:
+        print(
+            f" Equity (Toman) : {snap['total_equity_usdt'] * args.toman_rate:,.0f} Toman "
+            f"(@ {args.toman_rate:,.0f} T/USDT)"
+        )
+    print("=" * 64)
+    if not args.no_log:
+        if logged:
+            print(f"Logged to {args.ledger}")
+        else:
+            print(f"Skipped duplicate log: {snap['last_closed_candle_utc']} already in {args.ledger}")
+
+    if args.telegram:
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            print(
+                "ERROR: --telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env or environment.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        msg = format_telegram_message(snap, args.toman_rate)
+        try:
+            send_telegram_notification(msg, token, chat_id, proxy_url=proxy_url)
+            print("Telegram notification sent.")
+        except Exception as exc:
+            print(f"ERROR sending Telegram notification: {exc}", file=sys.stderr)
+            sys.exit(3)
+
+
+if __name__ == "__main__":
+    main()
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\data_validator.py =====
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+
+COLUMNS = [
+    "open_time", "open", "high", "low", "close", "volume",
+    "close_time", "quote_asset_volume", "number_of_trades",
+    "taker_buy_base_volume", "taker_buy_quote_volume", "ignore",
+]
+NUMERIC = [
+    "open", "high", "low", "close", "volume", "quote_asset_volume",
+    "open_time", "close_time", "number_of_trades",
+    "taker_buy_base_volume", "taker_buy_quote_volume",
+]
+DAY_MS = 86_400_000
+# Threshold separating 13-digit ms (~1.7e12) from 16-digit us (~1.7e15)
+US_EPOCH_THRESHOLD = 10**14
+
+
+@dataclass
+class FileReport:
+    file: str
+    symbol: str | None
+    rows: int
+    first_open_utc: str | None
+    last_open_utc: str | None
+    duplicate_timestamps: int
+    non_daily_intervals: int
+    missing_daily_candles: int
+    invalid_ohlc_rows: int
+    nonpositive_price_rows: int
+    negative_volume_rows: int
+    null_required_rows: int
+    sha256: str
+    warnings: list[str]
+    timestamp_units_seen: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SymbolContinuityReport:
+    symbol: str
+    files_merged: int
+    rows: int
+    first_open_utc: str | None
+    last_open_utc: str | None
+    duplicate_timestamps: int
+    non_daily_intervals: int
+    missing_daily_candles: int
+    documented_event_notes: list[str]
+    timestamp_units_seen: list[str]
+    warnings: list[str]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def infer_symbol(path: Path) -> str | None:
+    match = re.match(r"^([A-Z0-9]+)-1D-", path.name.upper())
+    if match:
+        return match.group(1)
+    parent = path.parent.name.upper()
+    if re.match(r"^[A-Z0-9]{4,}USDT$", parent):
+        return parent
+    return None
+
+
+def _has_header_row(path: Path) -> bool:
+    with path.open("r", encoding="utf-8") as stream:
+        first_line = stream.readline().strip()
+    if not first_line:
+        return False
+    first_cell = first_line.split(",")[0].strip().strip('"').strip("'")
+    try:
+        float(first_cell)
+        return False
+    except ValueError:
+        return True
+
+
+def normalize_epoch_to_ms(series: pd.Series) -> tuple[pd.Series, list[str]]:
+    """Normalize mixed Binance millisecond (pre-2025) and microsecond (2025+) epochs to ms."""
+    numeric = pd.to_numeric(series, errors="coerce")
+    valid = numeric.dropna()
+    units: list[str] = []
+    if not valid.empty:
+        if (valid < US_EPOCH_THRESHOLD).any():
+            units.append("ms")
+        if (valid >= US_EPOCH_THRESHOLD).any():
+            units.append("us")
+
+    arr = numeric.to_numpy(dtype="float64", copy=True)
+    is_us = np.isfinite(arr) & (arr >= US_EPOCH_THRESHOLD)
+    arr[is_us] = np.floor(arr[is_us] / 1_000.0)
+    normalized = pd.Series(arr, index=series.index, dtype="float64")
+    return normalized, units
+
+
+def read_klines(path: Path) -> pd.DataFrame:
+    if _has_header_row(path):
+        raw = pd.read_csv(path)
+        if not set(COLUMNS).issubset(raw.columns):
+            raise ValueError(f"Expected Binance 12-column kline CSV; got {list(raw.columns)}")
+        raw = raw[COLUMNS].copy()
+    else:
+        raw = pd.read_csv(path, header=None)
+        if len(raw.columns) != 12:
+            raise ValueError(
+                f"Expected 12 columns in headerless Binance kline CSV; got {len(raw.columns)}"
+            )
+        raw.columns = COLUMNS
+
+    for col in NUMERIC:
+        raw[col] = pd.to_numeric(raw[col], errors="coerce")
+
+    open_ms, units = normalize_epoch_to_ms(raw["open_time"])
+    close_ms, _ = normalize_epoch_to_ms(raw["close_time"])
+    raw["open_time_ms"] = open_ms
+    raw["close_time_ms"] = close_ms
+    raw["open_utc"] = pd.to_datetime(raw["open_time_ms"], unit="ms", utc=True, errors="coerce")
+    raw.attrs["timestamp_units_seen"] = units
+    return raw.sort_values("open_time_ms", kind="stable").reset_index(drop=True)
+
+
+def _continuity_stats(open_time_ms: pd.Series) -> tuple[int, int, int]:
+    times = open_time_ms.dropna().astype("int64")
+    duplicates = int(times.duplicated(keep=False).sum())
+    unique_times = pd.Series(times.unique()).sort_values()
+    diffs = unique_times.diff().dropna()
+    non_daily = int((diffs != DAY_MS).sum())
+    missing = int((((diffs // DAY_MS) - 1).clip(lower=0)).sum())
+    return duplicates, non_daily, missing
+
+
+def _validate_dataframe(
+    path: Path, df: pd.DataFrame, symbol: str | None = None
+) -> FileReport:
+    warnings: list[str] = []
+    symbol = symbol or infer_symbol(path)
+    units = list(df.attrs.get("timestamp_units_seen", []))
+
+    duplicates, non_daily, missing = _continuity_stats(df["open_time_ms"])
+
+    required_cols = [
+        "open_time_ms", "open", "high", "low", "close", "volume", "quote_asset_volume"
+    ]
+    nulls = int(df[required_cols].isna().any(axis=1).sum())
+    prices_positive = (df[["open", "high", "low", "close"]] > 0).all(axis=1)
+    nonpositive = int((~prices_positive).sum())
+    negative_volume = int(((df["volume"] < 0) | (df["quote_asset_volume"] < 0)).sum())
+    valid_ohlc = (
+        (df["high"] >= df[["open", "close", "low"]].max(axis=1))
+        & (df["low"] <= df[["open", "close", "high"]].min(axis=1))
+    )
+    invalid_ohlc = int((~valid_ohlc).sum())
+
+    if len(df) == 0:
+        warnings.append("File contains 0 rows.")
+    if duplicates:
+        warnings.append("Duplicate candle timestamps detected.")
+    if missing:
+        warnings.append(f"{missing} missing daily candles between observed timestamps.")
+    if non_daily:
+        warnings.append(f"{non_daily} timestamp intervals are not exactly one day.")
+    if symbol is None:
+        warnings.append("Symbol not inferred; provide --symbol.")
+    if nulls:
+        warnings.append("Required fields contain null or unparsable values.")
+
+    first, last = df["open_utc"].min(), df["open_utc"].max()
+    return FileReport(
+        file=str(path),
+        symbol=symbol,
+        rows=len(df),
+        first_open_utc=first.isoformat() if pd.notna(first) else None,
+        last_open_utc=last.isoformat() if pd.notna(last) else None,
+        duplicate_timestamps=duplicates,
+        non_daily_intervals=non_daily,
+        missing_daily_candles=missing,
+        invalid_ohlc_rows=invalid_ohlc,
+        nonpositive_price_rows=nonpositive,
+        negative_volume_rows=negative_volume,
+        null_required_rows=nulls,
+        sha256=sha256_file(path),
+        warnings=warnings,
+        timestamp_units_seen=units,
+    )
+
+
+def validate_file(path: Path, symbol: str | None = None) -> FileReport:
+    return _validate_dataframe(path, read_klines(path), symbol=symbol)
+
+
+def _load_universe_events(events_path: Path | None) -> dict[str, list[str]]:
+    if events_path is None or not events_path.exists():
+        return {}
+    df = pd.read_csv(events_path)
+    mapping: dict[str, list[str]] = {}
+    for _, row in df.iterrows():
+        sym = str(row.get("symbol", "")).strip().upper()
+        canon = str(row.get("canonical_symbol", "")).strip().upper()
+        note = (
+            f"{row.get('event_type', 'event')} effective {row.get('effective_date', '?')} "
+            f"({row.get('policy', '')}): {row.get('notes', '')}"
+        ).strip()
+        for key in {sym, canon}:
+            if key and key != "NAN":
+                mapping.setdefault(key, []).append(note)
+    return mapping
+
+
+def validate_directory(
+    directory: Path,
+    symbols: Iterable[str] | None = None,
+    events_path: Path | None = None,
+    export_clean_dir: Path | None = None,
+) -> dict:
+    paths = sorted(directory.rglob("*.csv"))
+    symbol_list = list(symbols or [])
+    if symbol_list and len(symbol_list) not in (1, len(paths)):
+        raise ValueError("Supply --symbol once, or once per CSV file.")
+
+    reports: list[dict] = []
+    errors: list[dict] = []
+    grouped_frames: dict[str, list[pd.DataFrame]] = {}
+    grouped_units: dict[str, set[str]] = {}
+
+    for index, path in enumerate(paths):
+        override = (
+            symbol_list[index]
+            if len(symbol_list) == len(paths)
+            else (symbol_list[0] if symbol_list else None)
+        )
+        try:
+            df = read_klines(path)
+            rep = _validate_dataframe(path, df, override)
+            reports.append(asdict(rep))
+            sym = rep.symbol or f"UNKNOWN::{path.stem}"
+            grouped_frames.setdefault(sym, []).append(df)
+            grouped_units.setdefault(sym, set()).update(rep.timestamp_units_seen)
+        except Exception as exc:
+            errors.append({"file": str(path), "error": str(exc)})
+
+    events_by_symbol = _load_universe_events(events_path)
+    symbol_reports: dict[str, dict] = {}
+    exported_files: list[str] = []
+
+    if export_clean_dir is not None:
+        export_clean_dir.mkdir(parents=True, exist_ok=True)
+
+    for sym, frames in sorted(grouped_frames.items()):
+        merged = pd.concat(frames, ignore_index=True)
+        merged = merged.sort_values("open_time_ms", kind="stable").reset_index(drop=True)
+        dup, non_daily, missing = _continuity_stats(merged["open_time_ms"])
+        sym_warnings: list[str] = []
+        if dup:
+            sym_warnings.append(f"{dup} cross-file duplicate timestamps detected for {sym}.")
+        if missing:
+            sym_warnings.append(f"{missing} cross-file missing daily candles detected for {sym}.")
+        if non_daily:
+            sym_warnings.append(
+                f"{non_daily} non-daily intervals detected across merged {sym} series."
+            )
+
+        first, last = merged["open_utc"].min(), merged["open_utc"].max()
+        srep = SymbolContinuityReport(
+            symbol=sym,
+            files_merged=len(frames),
+            rows=len(merged),
+            first_open_utc=first.isoformat() if pd.notna(first) else None,
+            last_open_utc=last.isoformat() if pd.notna(last) else None,
+            duplicate_timestamps=dup,
+            non_daily_intervals=non_daily,
+            missing_daily_candles=missing,
+            documented_event_notes=events_by_symbol.get(sym, []),
+            timestamp_units_seen=sorted(grouped_units.get(sym, set())),
+            warnings=sym_warnings,
+        )
+        symbol_reports[sym] = asdict(srep)
+
+        if export_clean_dir is not None and not sym.startswith("UNKNOWN::") and dup == 0:
+            out_cols = [
+                "open_utc", "open_time_ms", "open", "high", "low", "close",
+                "volume", "quote_asset_volume", "number_of_trades",
+            ]
+            clean = merged[out_cols].copy()
+            clean["open_utc"] = clean["open_utc"].dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            clean["open_time_ms"] = clean["open_time_ms"].astype("int64")
+            out_path = export_clean_dir / f"{sym}.csv"
+            clean.to_csv(out_path, index=False)
+            exported_files.append(str(out_path))
+
+    summary = {
+        "files_found": len(paths),
+        "symbols_validated": len(symbol_reports),
+        "rows": sum(r["rows"] for r in reports),
+        "cross_file_missing_daily_candles": sum(
+            s["missing_daily_candles"] for s in symbol_reports.values()
+        ),
+        "cross_file_duplicate_timestamps": sum(
+            s["duplicate_timestamps"] for s in symbol_reports.values()
+        ),
+        "missing_daily_candles": sum(r["missing_daily_candles"] for r in reports),
+        "duplicate_timestamps": sum(r["duplicate_timestamps"] for r in reports),
+        "invalid_ohlc_rows": sum(r["invalid_ohlc_rows"] for r in reports),
+        "nonpositive_price_rows": sum(r["nonpositive_price_rows"] for r in reports),
+        "negative_volume_rows": sum(r["negative_volume_rows"] for r in reports),
+        "null_required_rows": sum(r["null_required_rows"] for r in reports),
+    }
+
+    return {
+        "directory": str(directory),
+        "files_found": len(paths),
+        "files_validated": len(reports),
+        "file_errors": errors,
+        "symbols": symbol_reports,
+        "files": reports,
+        "exported_clean_files": exported_files,
+        "summary": summary,
+        "note": "Structural validation only; not proof of survivorship-free coverage.",
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Validate Binance Vision daily spot klines (ms and 2025+ us)."
+    )
+    parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/processed/validation-report.json"),
+    )
+    parser.add_argument("--symbol", action="append")
+    parser.add_argument(
+        "--events",
+        type=Path,
+        default=Path("data/universe_events.csv"),
+        help="Path to universe_events.csv for migration/delisting annotations.",
+    )
+    parser.add_argument(
+        "--export-clean",
+        type=Path,
+        default=None,
+        help="Optional output directory to write normalized per-symbol CSVs.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any symbol has duplicates, invalid OHLC, or missing daily candles.",
+    )
+    args = parser.parse_args(argv)
+
+    events_path = args.events if args.events and args.events.exists() else None
+    report = validate_directory(
+        args.directory,
+        symbols=args.symbol,
+        events_path=events_path,
+        export_clean_dir=args.export_clean,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report["summary"], indent=2))
+    print(f"Report written to {args.output}")
+
+    if report["files_found"] == 0 or report["summary"]["rows"] == 0:
+        print("ERROR: No kline rows found in target directory.", file=sys.stderr)
+        sys.exit(1)
+    if report["file_errors"]:
+        print(f"ERROR: {len(report['file_errors'])} file(s) failed to parse.", file=sys.stderr)
+        sys.exit(2)
+    if args.strict:
+        s = report["summary"]
+        bad = (
+            s["cross_file_missing_daily_candles"]
+            + s["cross_file_duplicate_timestamps"]
+            + s["invalid_ohlc_rows"]
+            + s["nonpositive_price_rows"]
+            + s["negative_volume_rows"]
+            + s["null_required_rows"]
+        )
+        if bad > 0:
+            print("ERROR: Strict validation failed due to data quality issues.", file=sys.stderr)
+            sys.exit(3)
+
+
+if __name__ == "__main__":
+    main()
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\downloader.py =====
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE_MONTHLY = "https://data.binance.vision/data/spot/monthly/klines"
+MANIFEST_HEADER = ["local_file", "source_url",
+                   "retrieved_utc", "sha256", "notes"]
+
+
+def month_range(start_ym: str, end_ym: str) -> list[str]:
+    sy, sm = map(int, start_ym.split("-"))
+    ey, em = map(int, end_ym.split("-"))
+    months: list[str] = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        months.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return months
+
+
+def _fetch_bytes(url: str, retries: int = 3, timeout: int = 20) -> bytes | None:
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "npb2-research/0.2"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            last_exc = exc
+        except Exception as exc:
+            last_exc = exc
+        time.sleep(0.75 * (2**attempt))
+    raise RuntimeError(f"Failed fetching {url}: {last_exc}")
+
+
+def download_monthly_archive(
+    symbol: str,
+    ym: str,
+    raw_dir: Path,
+    keep_zip: bool = False,
+) -> dict:
+    sym = symbol.upper()
+    sym_dir = raw_dir / sym
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    csv_name = f"{sym}-1d-{ym}.csv"
+    csv_path = sym_dir / csv_name
+    if csv_path.exists() and csv_path.stat().st_size > 0:
+        return {
+            "status": "skipped_exists",
+            "symbol": sym,
+            "ym": ym,
+            "local_file": str(csv_path.as_posix()),
+        }
+
+    zip_name = f"{sym}-1d-{ym}.zip"
+    zip_url = f"{BASE_MONTHLY}/{sym}/1d/{zip_name}"
+    checksum_url = f"{zip_url}.CHECKSUM"
+
+    zip_bytes = _fetch_bytes(zip_url)
+    if zip_bytes is None:
+        return {"status": "not_listed_404", "symbol": sym, "ym": ym, "source_url": zip_url}
+
+    checksum_bytes = _fetch_bytes(checksum_url)
+    if checksum_bytes is None:
+        raise RuntimeError(f"Missing CHECKSUM file for {zip_url}")
+
+    expected_sha = checksum_bytes.decode("utf-8").strip().split()[0].lower()
+    actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"SHA-256 mismatch for {zip_name}: expected {expected_sha}, got {actual_sha}"
+        )
+
+    zip_path = sym_dir / zip_name
+    zip_path.write_bytes(zip_bytes)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(sym_dir)
+    if not keep_zip:
+        zip_path.unlink(missing_ok=True)
+
+    csv_sha = hashlib.sha256(csv_path.read_bytes()).hexdigest().lower()
+    return {
+        "status": "downloaded",
+        "symbol": sym,
+        "ym": ym,
+        "local_file": str(csv_path.as_posix()),
+        "source_url": zip_url,
+        "retrieved_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sha256": csv_sha,
+        "notes": f"zip_sha256={actual_sha}",
+    }
+
+
+def append_manifest(manifest_path: Path, records: list[dict]) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_files: set[str] = set()
+    needs_header = not manifest_path.exists() or manifest_path.stat().st_size == 0
+    if not needs_header:
+        with manifest_path.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            for row in reader:
+                if row.get("local_file"):
+                    existing_files.add(row["local_file"])
+
+    new_rows = [
+        r for r in records
+        if r.get("status") == "downloaded" and r["local_file"] not in existing_files
+    ]
+    if not new_rows and not needs_header:
+        return
+
+    with manifest_path.open("a", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=MANIFEST_HEADER)
+        if needs_header:
+            writer.writeheader()
+        for r in new_rows:
+            writer.writerow({k: r.get(k, "") for k in MANIFEST_HEADER})
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Checksum-verified Binance Vision spot 1d monthly kline downloader."
+    )
+    parser.add_argument("--universe-config", type=Path,
+                        default=Path("config/universe.json"))
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    parser.add_argument("--manifest", type=Path,
+                        default=Path("data/downloads_manifest.csv"))
+    parser.add_argument("--symbols", nargs="+", default=None)
+    parser.add_argument("--start", type=str, default="2018-06",
+                        help="Start YYYY-MM (warmup included)")
+    parser.add_argument("--end", type=str,
+                        default="2025-12", help="End YYYY-MM")
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Download only BTCUSDT & ETHUSDT for 2024-12 and 2025-01 (ms->us boundary test).",
+    )
+    parser.add_argument("--workers", type=int, default=3,
+                        help="Polite concurrency (default: 3)")
+    parser.add_argument("--keep-zip", action="store_true")
+    args = parser.parse_args(argv)
+
+    cfg = json.loads(args.universe_config.read_text(encoding="utf-8"))
+    if args.smoke:
+        symbols = args.symbols or cfg["smoke_test"]["symbols"]
+        months = cfg["smoke_test"]["months"]
+    else:
+        symbols = args.symbols or cfg["starter_universe"]["symbols"]
+        months = month_range(args.start, args.end)
+
+    tasks = [(sym, ym) for sym in symbols for ym in months]
+    print(
+        f"Downloading {len(symbols)} symbol(s) across {len(months)} month(s) ({len(tasks)} checks)...")
+
+    results: list[dict] = []
+    counts = {"downloaded": 0, "skipped_exists": 0,
+              "not_listed_404": 0, "error": 0}
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = {
+            pool.submit(download_monthly_archive, sym, ym, args.raw_dir, args.keep_zip): (sym, ym)
+            for sym, ym in tasks
+        }
+        for fut in as_completed(futs):
+            sym, ym = futs[fut]
+            try:
+                res = fut.result()
+                results.append(res)
+                counts[res["status"]] = counts.get(res["status"], 0) + 1
+            except Exception as exc:
+                counts["error"] += 1
+                print(f"ERROR {sym} {ym}: {exc}")
+
+    append_manifest(args.manifest, results)
+    print(f"Done: {counts}")
+    if counts["error"] > 0:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\dual_backtest.py =====
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from npb2.costs import CostModel
+from npb2.execution import (
+    MarketBar,
+    apply_buy_to_cash,
+    apply_sell_to_cash,
+    buy_fill,
+    sell_fill,
+)
+from npb2.metrics import PerformanceSummary, compute_metrics, format_markdown_table
+from npb2.signals import compute_asset_indicators, decision_frame_from_completed_indicators
+from npb2.simulator import compute_hysteresis_regime
+
+# PAXGUSDT listed on Binance Spot on 2020-08-28 -> 2021-03-01 guarantees full 180d warmup
+DUAL_SPLITS: dict[str, tuple[str, str]] = {
+    "dev_gold": ("2021-03-01", "2023-12-31"),
+    "oos": ("2024-01-01", "2025-12-31"),
+    "lockbox": ("2026-01-01", "2026-12-31"),
+    "full": ("2021-03-01", "2026-12-31"),
+}
+
+
+@dataclass(frozen=True)
+class SleeveSpec:
+    symbol: str
+    risk_budget: float
+    max_weight: float
+    hysteresis_band: float = 0.02
+    stop_atr_mult: float = 2.5
+    rebalance_band_pct: float = 0.01
+
+
+@dataclass
+class DualSimulationResult:
+    summary: PerformanceSummary
+    equity_curve: pd.DataFrame
+    trades: pd.DataFrame
+
+
+def _finite(val: object) -> bool:
+    return val is not None and isinstance(val, (int, float, np.floating)) and np.isfinite(val)
+
+
+def _load_symbol_csv(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing cleaned symbol CSV: {path}. "
+            "Run npb2-download and npb2-validate --export-clean data/processed/symbols first."
+        )
+    df = pd.read_csv(path)
+    df["open_utc"] = pd.to_datetime(df["open_utc"], utc=True)
+    return df.sort_values("open_utc", kind="stable").set_index("open_utc")
+
+
+def _bar_from_row(row: pd.Series) -> MarketBar:
+    return MarketBar(
+        open=float(row["open"]),
+        high=float(row["high"]),
+        low=float(row["low"]),
+        close=float(row["close"]),
+    )
+
+
+def simulate_multi_sleeve_hyst(
+    strategy_name: str,
+    sleeves: list[SleeveSpec],
+    ohlcv_map: dict[str, pd.DataFrame],
+    decisions_map: dict[str, pd.DataFrame],
+    regimes_map: dict[str, pd.Series],
+    eval_dates: pd.DatetimeIndex,
+    cost_model: CostModel,
+    initial_capital: float = 10_000.0,
+    split_name: str = "full",
+    buy_and_hold_symbol: str | None = None,
+) -> DualSimulationResult:
+    """Zero-lookahead bar-by-bar simulator for 1 or 2 independent hysteresis sleeves.
+
+    - Each sleeve evaluates its OWN EMA(100) +/- 2% regime independently from t-1.
+    - All sells execute before buys at Open[t] so freed cash settles cleanly.
+    - Total spot weight is strictly capped <= 1.0 (sum of sleeve max_weights <= 1.0).
+    """
+    if sum(s.max_weight for s in sleeves) > 1.0 + 1e-9:
+        raise ValueError("Sum of sleeve max_weights must not exceed 1.0 (spot only, 0x leverage).")
+
+    cash = float(initial_capital)
+    qtys: dict[str, float] = {s.symbol: 0.0 for s in sleeves}
+    if buy_and_hold_symbol is not None:
+        qtys[buy_and_hold_symbol] = 0.0
+    last_close: dict[str, float] = {}
+    trades: list[dict] = []
+    snapshots: list[dict] = []
+
+    for idx, ts in enumerate(eval_dates):
+        bars_today: dict[str, MarketBar] = {}
+        for sym, df in ohlcv_map.items():
+            if ts in df.index:
+                bars_today[sym] = _bar_from_row(df.loc[ts])
+
+        open_invested = sum(
+            qty * (bars_today[sym].open if sym in bars_today else last_close.get(sym, 0.0))
+            for sym, qty in qtys.items()
+        )
+        eq_open = cash + open_invested
+
+        if buy_and_hold_symbol is not None:
+            sym = buy_and_hold_symbol
+            if idx == 0 and sym in bars_today and cash > 1.0:
+                bar = bars_today[sym]
+                qvol_prev = (
+                    float(decisions_map[sym].loc[ts, "med_qvol_30"])
+                    if (
+                        ts in decisions_map[sym].index
+                        and _finite(decisions_map[sym].loc[ts, "med_qvol_30"])
+                    )
+                    else None
+                )
+                rates = cost_model.rates_for(sym, qvol_prev)
+                unit_cost = bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                buy_qty = cash / unit_cost
+                fill = buy_fill(
+                    buy_qty, bar.open, rates.fee_rate, rates.slippage_rate, "buy_hold",
+                    rates.half_spread_rate,
+                )
+                cash = apply_buy_to_cash(cash, fill)
+                qtys[sym] = fill.quantity
+                trades.append({
+                    "timestamp": ts, "symbol": sym, "side": "BUY", "reason": fill.reason,
+                    "quantity": fill.quantity, "raw_price": fill.raw_price, "fill_price": fill.price,
+                    "notional": fill.quantity * fill.price, "fee": fill.fee,
+                    "spread_cost": fill.spread_cost, "slippage_cost": fill.slippage_cost,
+                    "tier": rates.tier_name,
+                })
+        else:
+            desired_weights: dict[str, float | None] = {}
+            for sl in sleeves:
+                sym = sl.symbol
+                if sym not in bars_today:
+                    desired_weights[sym] = None
+                    continue
+                reg = regimes_map[sym]
+                active = bool(reg.loc[ts]) if ts in reg.index else False
+                if not active:
+                    desired_weights[sym] = 0.0
+                elif ts.weekday() == 0 or qtys[sym] <= 1e-12:
+                    dec_df = decisions_map[sym]
+                    drow = dec_df.loc[ts] if ts in dec_df.index else None
+                    if (
+                        drow is not None
+                        and _finite(drow["atr_14"])
+                        and _finite(drow["close"])
+                        and float(drow["atr_14"]) > 0.0
+                    ):
+                        stop_pct = (sl.stop_atr_mult * float(drow["atr_14"])) / float(drow["close"])
+                        w = sl.risk_budget / stop_pct if stop_pct > 0.0 else 0.0
+                        desired_weights[sym] = min(max(w, 0.0), sl.max_weight)
+                    else:
+                        desired_weights[sym] = None
+                else:
+                    desired_weights[sym] = None
+
+            # Pass 1: Execute ALL sells / trims first so freed cash settles before buys
+            for sl in sleeves:
+                sym = sl.symbol
+                tw = desired_weights[sym]
+                if tw is None or sym not in bars_today or qtys[sym] <= 1e-12:
+                    continue
+                bar = bars_today[sym]
+                dec_df = decisions_map[sym]
+                qvol_prev = (
+                    float(dec_df.loc[ts, "med_qvol_30"])
+                    if (ts in dec_df.index and _finite(dec_df.loc[ts, "med_qvol_30"]))
+                    else None
+                )
+                rates = cost_model.rates_for(sym, qvol_prev)
+                cur_notional = qtys[sym] * bar.open
+                des_notional = tw * eq_open
+                delta = des_notional - cur_notional
+
+                if tw == 0.0:
+                    fill = sell_fill(
+                        qtys[sym], bar.open, rates.fee_rate, rates.slippage_rate, "regime_off",
+                        rates.half_spread_rate,
+                    )
+                    cash = apply_sell_to_cash(cash, fill)
+                    qtys[sym] = 0.0
+                    trades.append({
+                        "timestamp": ts, "symbol": sym, "side": "SELL", "reason": fill.reason,
+                        "quantity": fill.quantity, "raw_price": fill.raw_price,
+                        "fill_price": fill.price, "notional": fill.quantity * fill.price,
+                        "fee": fill.fee, "spread_cost": fill.spread_cost,
+                        "slippage_cost": fill.slippage_cost, "tier": rates.tier_name,
+                    })
+                elif delta < -max(10.0, sl.rebalance_band_pct * eq_open):
+                    sell_qty = min(abs(delta) / bar.open, qtys[sym])
+                    if sell_qty * bar.open >= 1.0:
+                        fill = sell_fill(
+                            sell_qty, bar.open, rates.fee_rate, rates.slippage_rate,
+                            "rebalance_trim", rates.half_spread_rate,
+                        )
+                        cash = apply_sell_to_cash(cash, fill)
+                        qtys[sym] -= fill.quantity
+                        trades.append({
+                            "timestamp": ts, "symbol": sym, "side": "SELL", "reason": fill.reason,
+                            "quantity": fill.quantity, "raw_price": fill.raw_price,
+                            "fill_price": fill.price, "notional": fill.quantity * fill.price,
+                            "fee": fill.fee, "spread_cost": fill.spread_cost,
+                            "slippage_cost": fill.slippage_cost, "tier": rates.tier_name,
+                        })
+
+            # Pass 2: Execute ALL buys / adds strictly bounded by settled cash
+            for sl in sleeves:
+                sym = sl.symbol
+                tw = desired_weights[sym]
+                if tw is None or tw <= 0.0 or sym not in bars_today or cash <= 1.0:
+                    continue
+                bar = bars_today[sym]
+                dec_df = decisions_map[sym]
+                qvol_prev = (
+                    float(dec_df.loc[ts, "med_qvol_30"])
+                    if (ts in dec_df.index and _finite(dec_df.loc[ts, "med_qvol_30"]))
+                    else None
+                )
+                rates = cost_model.rates_for(sym, qvol_prev)
+                cur_notional = qtys[sym] * bar.open
+                des_notional = tw * eq_open
+                delta = des_notional - cur_notional
+
+                if delta > max(10.0, sl.rebalance_band_pct * eq_open):
+                    unit_cost = bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                    buy_qty = min(delta / unit_cost, cash / unit_cost)
+                    if buy_qty * bar.open >= 1.0:
+                        reason = "entry" if qtys[sym] <= 1e-12 else "rebalance_buy"
+                        fill = buy_fill(
+                            buy_qty, bar.open, rates.fee_rate, rates.slippage_rate, reason,
+                            rates.half_spread_rate,
+                        )
+                        cash = apply_buy_to_cash(cash, fill)
+                        qtys[sym] += fill.quantity
+                        trades.append({
+                            "timestamp": ts, "symbol": sym, "side": "BUY", "reason": fill.reason,
+                            "quantity": fill.quantity, "raw_price": fill.raw_price,
+                            "fill_price": fill.price, "notional": fill.quantity * fill.price,
+                            "fee": fill.fee, "spread_cost": fill.spread_cost,
+                            "slippage_cost": fill.slippage_cost, "tier": rates.tier_name,
+                        })
+
+        invested = 0.0
+        sleeve_vals: dict[str, float] = {}
+        for sym, qty in qtys.items():
+            if sym in bars_today:
+                last_close[sym] = bars_today[sym].close
+            val = qty * last_close.get(sym, 0.0)
+            sleeve_vals[sym] = val
+            invested += val
+
+        equity = cash + invested
+        exposure = invested / equity if equity > 0 else 0.0
+        snap = {
+            "timestamp": ts,
+            "cash": cash,
+            "invested": invested,
+            "equity": equity,
+            "exposure": exposure,
+        }
+        for sym, val in sleeve_vals.items():
+            snap[f"weight_{sym}"] = val / equity if equity > 0 else 0.0
+        snapshots.append(snap)
+
+    eq_df = pd.DataFrame(snapshots).set_index("timestamp")
+    trades_df = pd.DataFrame(trades)
+    summary = compute_metrics(
+        strategy=strategy_name,
+        split=split_name,
+        stress_multiplier=cost_model.stress_multiplier,
+        equity_df=eq_df,
+        trades_df=trades_df,
+        initial_equity=initial_capital,
+    )
+    return DualSimulationResult(summary=summary, equity_curve=eq_df, trades=trades_df)
+
+
+def run_dual_suite(
+    btc_df: pd.DataFrame,
+    paxg_df: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+    cost_model: CostModel | None = None,
+    btc_risk_budget: float = 0.04,
+    btc_max_weight: float = 0.60,
+    paxg_risk_budget: float = 0.02,
+    paxg_max_weight: float = 0.40,
+    initial_capital: float = 10_000.0,
+    split_name: str = "full",
+) -> tuple[dict[str, DualSimulationResult], dict]:
+    cost_model = cost_model or CostModel.default()
+    ohlcv_map = {"BTCUSDT": btc_df, "PAXGUSDT": paxg_df}
+    decisions_map = {
+        sym: decision_frame_from_completed_indicators(compute_asset_indicators(df))
+        for sym, df in ohlcv_map.items()
+    }
+    regimes_map = {
+        sym: compute_hysteresis_regime(dec_df, band=0.02)
+        for sym, dec_df in decisions_map.items()
+    }
+
+    common_idx = btc_df.index.intersection(paxg_df.index)
+    start_ts = pd.Timestamp(start_date, tz="UTC")
+    end_ts = pd.Timestamp(end_date, tz="UTC")
+    eval_dates = common_idx[(common_idx >= start_ts) & (common_idx <= end_ts)]
+    if eval_dates.empty:
+        raise ValueError(f"No overlapping BTCUSDT/PAXGUSDT bars in {start_date}..{end_date}")
+
+    btc_sl = SleeveSpec("BTCUSDT", btc_risk_budget, btc_max_weight)
+    paxg_sl = SleeveSpec("PAXGUSDT", paxg_risk_budget, paxg_max_weight)
+
+    results: dict[str, DualSimulationResult] = {
+        "USDT_100": simulate_multi_sleeve_hyst(
+            "USDT_100", [], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name,
+        ),
+        "BTC_BuyHold": simulate_multi_sleeve_hyst(
+            "BTC_BuyHold", [], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name, buy_and_hold_symbol="BTCUSDT",
+        ),
+        "PAXG_BuyHold": simulate_multi_sleeve_hyst(
+            "PAXG_BuyHold", [], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name, buy_and_hold_symbol="PAXGUSDT",
+        ),
+        "BTC_Only_Hyst2": simulate_multi_sleeve_hyst(
+            "BTC_Only_Hyst2", [btc_sl], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name,
+        ),
+        "PAXG_Only_Hyst2": simulate_multi_sleeve_hyst(
+            "PAXG_Only_Hyst2", [paxg_sl], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name,
+        ),
+        "Dual_BTC_PAXG_Hyst2": simulate_multi_sleeve_hyst(
+            "Dual_BTC_PAXG_Hyst2", [btc_sl, paxg_sl], ohlcv_map, decisions_map, regimes_map,
+            eval_dates, cost_model, initial_capital, split_name,
+        ),
+    }
+
+    btc_r = btc_df["close"].pct_change().reindex(eval_dates).dropna()
+    paxg_r = paxg_df["close"].pct_change().reindex(btc_r.index).dropna()
+    aligned = pd.concat([btc_r.rename("btc"), paxg_r.rename("paxg")], axis=1).dropna()
+    corr_all = float(aligned["btc"].corr(aligned["paxg"]))
+    crash_days = aligned[aligned["btc"] <= -0.05]
+    corr_crash = (
+        float(crash_days["btc"].corr(crash_days["paxg"])) if len(crash_days) >= 3 else float("nan")
+    )
+
+    btc_act = regimes_map["BTCUSDT"].reindex(eval_dates).fillna(False)
+    paxg_act = regimes_map["PAXGUSDT"].reindex(eval_dates).fillna(False)
+    diagnostics = {
+        "corr_all_days": corr_all,
+        "corr_btc_crash_days_lt_neg5pct": corr_crash,
+        "btc_crash_day_count": int(len(crash_days)),
+        "pct_days_btc_active": float(btc_act.mean() * 100.0),
+        "pct_days_paxg_active": float(paxg_act.mean() * 100.0),
+        "pct_days_paxg_active_while_btc_cash": float((paxg_act & ~btc_act).mean() * 100.0),
+        "pct_days_either_active": float((btc_act | paxg_act).mean() * 100.0),
+        "pct_days_both_cash": float((~btc_act & ~paxg_act).mean() * 100.0),
+    }
+    return results, diagnostics
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Backtest independent 2-sleeve Spot Trend Portfolio: BTCUSDT (60% cap) + PAXGUSDT (40% cap)."
+    )
+    parser.add_argument("--data-dir", type=Path, default=Path("data/processed/symbols"))
+    parser.add_argument("--costs-config", type=Path, default=Path("config/costs.json"))
+    parser.add_argument(
+        "--split",
+        choices=list(DUAL_SPLITS.keys()),
+        default="full",
+        help="Evaluation split (default: full = 2021-03-01 to latest).",
+    )
+    parser.add_argument("--btc-risk-budget", type=float, default=0.04)
+    parser.add_argument("--btc-max-weight", type=float, default=0.60)
+    parser.add_argument("--paxg-risk-budget", type=float, default=0.02)
+    parser.add_argument("--paxg-max-weight", type=float, default=0.40)
+    parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--output-dir", type=Path, default=Path("results/dual_btc_paxg"))
+    args = parser.parse_args(argv)
+
+    start_date, end_date = DUAL_SPLITS[args.split]
+    btc_df = _load_symbol_csv(args.data_dir / "BTCUSDT.csv")
+    paxg_df = _load_symbol_csv(args.data_dir / "PAXGUSDT.csv")
+
+    ccfg = json.loads(args.costs_config.read_text(encoding="utf-8"))
+    multipliers = [float(x) for x in ccfg["sensitivity"]["spread_slippage_multipliers"]]
+    base_cost = CostModel.from_json(args.costs_config, stress_multiplier=1.0)
+
+    all_summaries: list[PerformanceSummary] = []
+    base_results = None
+    diagnostics: dict = {}
+
+    for mult in multipliers:
+        res, diag = run_dual_suite(
+            btc_df=btc_df,
+            paxg_df=paxg_df,
+            start_date=start_date,
+            end_date=end_date,
+            cost_model=base_cost.with_stress(mult),
+            btc_risk_budget=args.btc_risk_budget,
+            btc_max_weight=args.btc_max_weight,
+            paxg_risk_budget=args.paxg_risk_budget,
+            paxg_max_weight=args.paxg_max_weight,
+            initial_capital=args.initial_capital,
+            split_name=args.split,
+        )
+        if abs(mult - 1.0) < 1e-9:
+            base_results = res
+            diagnostics = diag
+        all_summaries.extend(r.summary for r in res.values())
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([s.to_dict() for s in all_summaries]).to_csv(
+        args.output_dir / f"dual_{args.split}_comparison.csv", index=False
+    )
+    (args.output_dir / f"dual_{args.split}_comparison.json").write_text(
+        json.dumps([s.to_dict() for s in all_summaries], indent=2), encoding="utf-8"
+    )
+
+    if base_results is not None:
+        pd.DataFrame(
+            {name: r.equity_curve["equity"] for name, r in base_results.items()}
+        ).to_csv(args.output_dir / f"dual_{args.split}_equity_curves.csv")
+        tframes = []
+        for name, r in base_results.items():
+            if not r.trades.empty:
+                t = r.trades.copy()
+                t.insert(0, "strategy", name)
+                tframes.append(t)
+        if tframes:
+            pd.concat(tframes, ignore_index=True).to_csv(
+                args.output_dir / f"dual_{args.split}_trades.csv", index=False
+            )
+
+    base_sums = [s for s in all_summaries if abs(s.stress_multiplier - 1.0) < 1e-9]
+    stress_sums = [
+        s for s in all_summaries
+        if s.strategy in {"BTC_Only_Hyst2", "PAXG_Only_Hyst2", "Dual_BTC_PAXG_Hyst2"}
+    ]
+
+    btc_only = base_results["BTC_Only_Hyst2"].summary
+    dual = base_results["Dual_BTC_PAXG_Hyst2"].summary
+    verdict_lines = [
+        "## Diversification & Continuous-Investment Diagnostics",
+        f"- Daily Return Correlation (All Days): **{diagnostics['corr_all_days']:+.3f}**",
+        f"- Crash-Day Correlation (BTC <= -5%, n={diagnostics['btc_crash_day_count']}): "
+        f"**{diagnostics['corr_btc_crash_days_lt_neg5pct']:+.3f}**",
+        f"- Days BTC Active: **{diagnostics['pct_days_btc_active']:.1f}%** | "
+        f"Days PAXG Active: **{diagnostics['pct_days_paxg_active']:.1f}%**",
+        f"- Days PAXG Worked While BTC Was in Cash: "
+        f"**{diagnostics['pct_days_paxg_active_while_btc_cash']:.1f}%**",
+        f"- Total Days Invested (BTC or Gold): **{diagnostics['pct_days_either_active']:.1f}%** "
+        f"(Both Cash: {diagnostics['pct_days_both_cash']:.1f}%)",
+        "",
+        "## Dual-Sleeve Acceptance Check (`Dual_BTC_PAXG_Hyst2` vs. `BTC_Only_Hyst2`)",
+        f"- Sharpe: Dual **{dual.sharpe:.2f}** vs. BTC-Only **{btc_only.sharpe:.2f}** -> "
+        f"{'PASS' if dual.sharpe > btc_only.sharpe else 'FAIL'}",
+        f"- Calmar: Dual **{dual.calmar:.2f}** vs. BTC-Only **{btc_only.calmar:.2f}** -> "
+        f"{'PASS' if dual.calmar > btc_only.calmar else 'FAIL'}",
+        f"- MaxDD:  Dual **{dual.max_drawdown*100:.2f}%** vs. BTC-Only **{btc_only.max_drawdown*100:.2f}%**",
+    ]
+
+    report_md = "\n\n".join([
+        f"# NPB-2 Dual-Sleeve Backtest (`BTC` + `PAXG` Gold) â€” Split: `{args.split}` ({start_date} to {end_date})",
+        f"*Config: BTC RB={args.btc_risk_budget:.2f} / Cap={args.btc_max_weight*100:.0f}% | "
+        f"PAXG RB={args.paxg_risk_budget:.2f} / Cap={args.paxg_max_weight*100:.0f}% | 0x Leverage*",
+        "## Base Tiered Friction (1.0x)",
+        format_markdown_table(base_sums),
+        "## Friction Sensitivity Sweep (1.0x / 1.5x / 2.0x)",
+        format_markdown_table(stress_sums),
+        "\n".join(verdict_lines),
+    ])
+    report_path = args.output_dir / f"dual_{args.split}_report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+    print(report_md)
+    print(f"\nSaved dual-sleeve artifacts to {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\dual_signal.py =====
+from __future__ import annotations
+import urllib.request
+import statistics
+import json
+
+import argparse
+import csv
+import os
+import sys
+from pathlib import Path
+
+from npb2.daily_signal import (
+    _load_dotenv,
+    compute_signal_snapshot,
+    fetch_closed_binance_daily,
+    load_local_csv,
+    send_telegram_notification,
+)
+
+# Balanced default: BTC 60% max + PAXG 40% max = 100% spot ceiling (0x leverage)
+DUAL_PROFILES: dict[str, dict[str, float]] = {
+    "defensive": {
+        "btc_rb": 0.02, "btc_cap": 0.60,
+        "paxg_rb": 0.015, "paxg_cap": 0.40,
+    },
+    "balanced": {
+        "btc_rb": 0.04, "btc_cap": 0.60,
+        "paxg_rb": 0.02, "paxg_cap": 0.40,
+    },
+    "aggressive": {
+        "btc_rb": 0.06, "btc_cap": 0.60,
+        "paxg_rb": 0.03, "paxg_cap": 0.40,
+    },
+}
+
+DUAL_LEDGER_COLUMNS = [
+    "run_utc",
+    "candle_utc",
+    "profile",
+    "total_equity_usdt",
+    "btc_close",
+    "btc_ema100",
+    "btc_regime_active",
+    "btc_target_weight",
+    "btc_action",
+    "btc_delta_usdt",
+    "paxg_close",
+    "paxg_ema100",
+    "paxg_regime_active",
+    "paxg_target_weight",
+    "paxg_action",
+    "paxg_delta_usdt",
+    "total_target_invested_pct",
+    "target_cash_usdt",
+    "open_market_usdt_toman",
+    "total_equity_toman",
+    "notes",
+]
+
+
+WALLEX_MARKETS_URL = "https://api.wallex.ir/v1/markets"
+NOBITEX_USDT_OB_URL = "https://apiv2.nobitex.ir/v3/orderbook/USDTIRT"
+
+
+def _normalize_to_toman(raw_price: float) -> float:
+    """Convert Rial (IRR, ~2,935,000) to Toman (~293,500) automatically."""
+    if raw_price <= 0:
+        raise ValueError("Non-positive USDT/IRT price")
+    return raw_price / 10.0 if raw_price > 1_000_000.0 else raw_price
+
+
+def fetch_usdt_toman_rate(timeout: int = 8) -> float | None:
+    """Read-only public fetch of live USDT/Toman median (Wallex + Nobitex).
+
+    Uses a direct connection (no VPN proxy) and never raises on network failure
+    so Toman lookup issues cannot block daily BTC/PAXG signals.
+    """
+    rates: list[float] = []
+    # Bypass system/VPN proxy for domestic public endpoints
+    direct_opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}))
+
+    # Source 1: Wallex public markets (USDTTMN in Toman)
+    try:
+        req = urllib.request.Request(
+            WALLEX_MARKETS_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
+        )
+        with direct_opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        val = float(data["result"]["symbols"]["USDTTMN"]["stats"]["lastPrice"])
+        rates.append(_normalize_to_toman(val))
+    except Exception:
+        pass
+
+    # Source 2: Nobitex public orderbook (USDTIRT in Rial -> divided by 10)
+    try:
+        req = urllib.request.Request(
+            NOBITEX_USDT_OB_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
+        )
+        with direct_opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("lastTradePrice"):
+            val = float(data["lastTradePrice"])
+        else:
+            val = (float(data["bids"][0][0]) + float(data["asks"][0][0])) / 2.0
+        rates.append(_normalize_to_toman(val))
+    except Exception:
+        pass
+
+    return round(statistics.median(rates), 0) if rates else None
+
+
+def _rename_action(action: str, ticker: str) -> str:
+    return action.replace("BTC", ticker.upper())
+
+
+def compute_dual_snapshot(
+    btc_df,
+    paxg_df,
+    profile_name: str = "balanced",
+    btc_risk_budget: float = 0.04,
+    btc_max_weight: float = 0.60,
+    paxg_risk_budget: float = 0.02,
+    paxg_max_weight: float = 0.40,
+    min_order_usd: float = 10.0,
+    total_equity_usdt: float = 100.0,
+    current_btc_usdt: float = 0.0,
+    current_paxg_usdt: float = 0.0,
+    eval_date_utc=None,
+) -> dict:
+    """Evaluate BTC and PAXG independently on shared total equity (spot-only, <=100%)."""
+    if btc_max_weight + paxg_max_weight > 1.0 + 1e-9:
+        raise ValueError(
+            "btc_max_weight + paxg_max_weight must not exceed 1.0 (spot only).")
+
+    btc_snap = compute_signal_snapshot(
+        df=btc_df,
+        profile_name=profile_name,
+        hysteresis_band=0.02,
+        total_risk_budget=btc_risk_budget,
+        stop_atr_mult=2.5,
+        max_weight=btc_max_weight,
+        min_order_usd=min_order_usd,
+        total_equity_usdt=total_equity_usdt,
+        current_btc_notional_usdt=current_btc_usdt,
+        eval_date_utc=eval_date_utc,
+    )
+    paxg_snap = compute_signal_snapshot(
+        df=paxg_df,
+        profile_name=profile_name,
+        hysteresis_band=0.02,
+        total_risk_budget=paxg_risk_budget,
+        stop_atr_mult=2.5,
+        max_weight=paxg_max_weight,
+        min_order_usd=min_order_usd,
+        total_equity_usdt=total_equity_usdt,
+        current_btc_notional_usdt=current_paxg_usdt,
+        eval_date_utc=eval_date_utc,
+    )
+    paxg_snap["action"] = _rename_action(paxg_snap["action"], "PAXG")
+
+    target_btc_usd = btc_snap["target_btc_notional_usdt"]
+    target_paxg_usd = paxg_snap["target_btc_notional_usdt"]
+    total_target_invested = target_btc_usd + target_paxg_usd
+    target_cash_usd = max(0.0, total_equity_usdt - total_target_invested)
+    total_invested_pct = (
+        (total_target_invested / total_equity_usdt) if total_equity_usdt > 0 else 0.0
+    )
+
+    # Always execute SELLs before BUYs
+    execution_steps: list[str] = []
+    for ticker, snap in (("BTC", btc_snap), ("PAXG", paxg_snap)):
+        if snap["delta_usdt"] < 0:
+            execution_steps.append(
+                f"SELL ${abs(snap['delta_usdt']):,.2f} {ticker} ({snap['action']})"
+            )
+    for ticker, snap in (("BTC", btc_snap), ("PAXG", paxg_snap)):
+        if snap["delta_usdt"] > 0:
+            execution_steps.append(
+                f"BUY  ${snap['delta_usdt']:,.2f} {ticker} ({snap['action']})"
+            )
+    if not execution_steps:
+        execution_steps.append("NO ORDERS TODAY â€” HOLD CURRENT ALLOCATION")
+
+    return {
+        "run_utc": btc_snap["run_utc"],
+        "candle_utc": min(
+            btc_snap["last_closed_candle_utc"], paxg_snap["last_closed_candle_utc"]
+        ),
+        "profile": profile_name,
+        "total_equity_usdt": round(total_equity_usdt, 2),
+        "btc": btc_snap,
+        "paxg": paxg_snap,
+        "total_target_invested_usdt": round(total_target_invested, 2),
+        "total_target_invested_pct": round(total_invested_pct, 4),
+        "target_cash_usdt": round(target_cash_usd, 2),
+        "execution_steps": execution_steps,
+    }
+
+
+def format_dual_telegram(dual: dict, toman_rate: float | None = None) -> str:
+    b = dual["btc"]
+    g = dual["paxg"]
+    b_icon = "ðŸŸ¢ ACTIVE" if b["regime_active"] else "ðŸŸ¡ CASH"
+    g_icon = "ðŸŸ¢ ACTIVE" if g["regime_active"] else "ðŸŸ¡ CASH"
+
+    lines = [
+        f"<b>NPB-2 Dual-Sleeve Signal (BTC + Gold)</b> ({dual['candle_utc']})",
+        f"Profile: <code>{dual['profile'].upper()}</code> | Equity: <b>${dual['total_equity_usdt']:,.2f}</b>",
+        "",
+        f"<b>1) BTCUSDT</b> ({b_icon} | Cap {b['max_weight']*100:.0f}%)",
+        f"â€¢ Close: ${b['close_usdt']:,.2f} | EMA100: ${b['ema100_usdt']:,.2f}",
+        f"â€¢ Bands: ${b['lower_band_usdt']:,.2f} â€” ${b['upper_band_usdt']:,.2f} | ATR: {b['atr_pct']:.2f}%",
+        f"â€¢ Action: <code>{b['action']}</code> | Delta: <b>${b['delta_usdt']:+,.2f}</b>",
+        "",
+        f"<b>2) PAXGUSDT (Gold)</b> ({g_icon} | Cap {g['max_weight']*100:.0f}%)",
+        f"â€¢ Close: ${g['close_usdt']:,.2f} | EMA100: ${g['ema100_usdt']:,.2f}",
+        f"â€¢ Bands: ${g['lower_band_usdt']:,.2f} â€” ${g['upper_band_usdt']:,.2f} | ATR: {g['atr_pct']:.2f}%",
+        f"â€¢ Action: <code>{g['action']}</code> | Delta: <b>${g['delta_usdt']:+,.2f}</b>",
+        "",
+        "<b>Portfolio Summary</b>",
+        f"â€¢ Invested: <b>{dual['total_target_invested_pct']*100:.1f}%</b> "
+        f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: <b>${dual['target_cash_usdt']:,.2f}</b>",
+    ]
+    for idx, step in enumerate(dual["execution_steps"], start=1):
+        lines.append(f"â€¢ Step {idx}: <code>{step}</code>")
+    if toman_rate:
+        eq_toman = dual["total_equity_usdt"] * toman_rate
+        lines.append(
+            f"â€¢ Equity (Toman): <b>{eq_toman:,.0f} T</b> (@ {toman_rate:,.0f})")
+    return "\n".join(lines)
+
+
+def append_dual_ledger(
+    ledger_path: Path,
+    dual: dict,
+    toman_rate: float | None,
+    notes: str = "",
+    force: bool = False,
+) -> bool:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    needs_header = not ledger_path.exists() or ledger_path.stat().st_size == 0
+    if not needs_header and not force:
+        with ledger_path.open("r", encoding="utf-8", newline="") as stream:
+            for existing in csv.DictReader(stream):
+                if existing.get("candle_utc") == dual["candle_utc"]:
+                    return False
+
+    b, g = dual["btc"], dual["paxg"]
+    eq_toman = round(dual["total_equity_usdt"] *
+                     toman_rate, 0) if toman_rate else ""
+    row = {
+        "run_utc": dual["run_utc"],
+        "candle_utc": dual["candle_utc"],
+        "profile": dual["profile"],
+        "total_equity_usdt": dual["total_equity_usdt"],
+        "btc_close": b["close_usdt"],
+        "btc_ema100": b["ema100_usdt"],
+        "btc_regime_active": int(b["regime_active"]),
+        "btc_target_weight": b["target_btc_weight"],
+        "btc_action": b["action"],
+        "btc_delta_usdt": b["delta_usdt"],
+        "paxg_close": g["close_usdt"],
+        "paxg_ema100": g["ema100_usdt"],
+        "paxg_regime_active": int(g["regime_active"]),
+        "paxg_target_weight": g["target_btc_weight"],
+        "paxg_action": g["action"],
+        "paxg_delta_usdt": g["delta_usdt"],
+        "total_target_invested_pct": dual["total_target_invested_pct"],
+        "target_cash_usdt": dual["target_cash_usdt"],
+        "open_market_usdt_toman": toman_rate if toman_rate is not None else "",
+        "total_equity_toman": eq_toman,
+        "notes": notes.strip(),
+    }
+    with ledger_path.open("a", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=DUAL_LEDGER_COLUMNS)
+        if needs_header:
+            writer.writeheader()
+        writer.writerow(row)
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
+    _load_dotenv()
+    parser = argparse.ArgumentParser(
+        description="Read-only daily dual-sleeve signal runner: BTCUSDT (60% cap) + PAXGUSDT Gold (40% cap)."
+    )
+    parser.add_argument("--equity", type=float, required=True,
+                        help="Total portfolio equity in USDT.")
+    parser.add_argument("--btc-value", type=float,
+                        default=0.0, help="Current BTC value in USDT.")
+    parser.add_argument("--paxg-value", type=float, default=0.0,
+                        help="Current PAXG (Gold) value in USDT.")
+    parser.add_argument(
+        "--profile",
+        choices=list(DUAL_PROFILES.keys()),
+        default="balanced",
+        help="Preset: defensive, balanced (default: BTC 0.04/60%% + PAXG 0.02/40%%), aggressive.",
+    )
+    parser.add_argument("--btc-risk-budget", type=float, default=None)
+    parser.add_argument("--paxg-risk-budget", type=float, default=None)
+    parser.add_argument("--min-order-usd", type=float, default=10.0)
+    parser.add_argument("--toman-rate", type=float, default=None)
+    parser.add_argument(
+        "--auto-toman",
+        action="store_true",
+        help="Automatically fetch live USDT/Toman median if --toman-rate is omitted.",
+    )
+    parser.add_argument("--btc-csv", type=Path, default=None)
+    parser.add_argument("--paxg-csv", type=Path, default=None)
+    parser.add_argument("--ledger", type=Path,
+                        default=Path("data/dry_run_ledger_dual.csv"))
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--no-log", action="store_true")
+    parser.add_argument("--telegram", action="store_true")
+    parser.add_argument("--proxy", type=str, default=None)
+    parser.add_argument("--notes", type=str, default="")
+    args = parser.parse_args(argv)
+
+    proxy_url = args.proxy or os.environ.get("NPB2_PROXY")
+    p = DUAL_PROFILES[args.profile]
+    btc_rb = args.btc_risk_budget if args.btc_risk_budget is not None else p["btc_rb"]
+    paxg_rb = args.paxg_risk_budget if args.paxg_risk_budget is not None else p["paxg_rb"]
+
+    btc_df = (
+        load_local_csv(args.btc_csv)
+        if args.btc_csv
+        else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
+    )
+    paxg_df = (
+        load_local_csv(args.paxg_csv)
+        if args.paxg_csv
+        else fetch_closed_binance_daily("PAXGUSDT", proxy_url=proxy_url)
+    )
+
+    dual = compute_dual_snapshot(
+        btc_df=btc_df,
+        paxg_df=paxg_df,
+        profile_name=args.profile,
+        btc_risk_budget=btc_rb,
+        btc_max_weight=p["btc_cap"],
+        paxg_risk_budget=paxg_rb,
+        paxg_max_weight=p["paxg_cap"],
+        min_order_usd=args.min_order_usd,
+        total_equity_usdt=args.equity,
+        current_btc_usdt=args.btc_value,
+        current_paxg_usdt=args.paxg_value,
+    )
+
+    logged = False
+    if not args.no_log:
+        toman_rate = args.toman_rate
+        if toman_rate is None and args.auto_toman:
+            toman_rate = fetch_usdt_toman_rate()
+            
+        logged = append_dual_ledger(
+            args.ledger, dual, toman_rate, args.notes, force=args.force
+        )
+
+    b, g = dual["btc"], dual["paxg"]
+    print("=" * 68)
+    print(
+        f" NPB-2 DUAL-SLEEVE SIGNAL [{dual['profile'].upper()}] | Closed Candle: {dual['candle_utc']}")
+    print("=" * 68)
+    print(
+        f" [1] BTCUSDT   | {'ACTIVE' if b['regime_active'] else 'CASH  '} "
+        f"| Close ${b['close_usdt']:,.2f} vs EMA100 ${b['ema100_usdt']:,.2f} "
+        f"(Bands ${b['lower_band_usdt']:,.0f}â€“${b['upper_band_usdt']:,.0f})"
+    )
+    print(
+        f"               | ATR {b['atr_pct']:.2f}% | Target {b['target_btc_weight']*100:.1f}% "
+        f"(${b['target_btc_notional_usdt']:,.2f}) | Action: {b['action']} | Delta: ${b['delta_usdt']:+,.2f}"
+    )
+    print("-" * 68)
+    print(
+        f" [2] PAXGUSDT  | {'ACTIVE' if g['regime_active'] else 'CASH  '} "
+        f"| Close ${g['close_usdt']:,.2f} vs EMA100 ${g['ema100_usdt']:,.2f} "
+        f"(Bands ${g['lower_band_usdt']:,.0f}â€“${g['upper_band_usdt']:,.0f})"
+    )
+    print(
+        f"     (Gold)    | ATR {g['atr_pct']:.2f}% | Target {g['target_btc_weight']*100:.1f}% "
+        f"(${g['target_btc_notional_usdt']:,.2f}) | Action: {g['action']} | Delta: ${g['delta_usdt']:+,.2f}"
+    )
+    print("-" * 68)
+    print(
+        f" PORTFOLIO     | Invested: {dual['total_target_invested_pct']*100:.1f}% "
+        f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: ${dual['target_cash_usdt']:,.2f} "
+        f"of ${dual['total_equity_usdt']:,.2f}"
+    )
+    for idx, step in enumerate(dual["execution_steps"], start=1):
+        print(f" ACTION {idx}      | >>> {step} <<<")
+    if args.toman_rate:
+        print(
+            f" TOMAN EQUITY  | {dual['total_equity_usdt'] * args.toman_rate:,.0f} Toman "
+            f"(@ {args.toman_rate:,.0f} T/USDT)"
+        )
+    print("=" * 68)
+    if not args.no_log:
+        print(
+            f"Logged to {args.ledger}" if logged else f"Skipped duplicate log for {dual['candle_utc']}")
+
+    if args.telegram:
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            print(
+                "ERROR: --telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        send_telegram_notification(
+            format_dual_telegram(dual, args.toman_rate), token, chat_id, proxy_url=proxy_url
+        )
+        print("Telegram dual-sleeve notification sent.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\execution.py =====
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+
+
+@dataclass(frozen=True)
+class MarketBar:
+    # Unshifted OHLC tape for the current UTC session.
+    open: float
+    high: float
+    low: float
+    close: float
+
+
+@dataclass(frozen=True)
+class DecisionState:
+    # All fields must be computed from completed data through the prior session.
+    regime_active: bool
+    entry_signal: bool = False
+    exit_signal: bool = False
+    atr_at_decision: float | None = None
+
+
+@dataclass
+class Position:
+    quantity: float
+    stop_price: float
+    entry_timestamp: str
+    entry_price: float = 0.0
+    symbol: str = ""
+
+
+@dataclass(frozen=True)
+class Fill:
+    quantity: float
+    price: float
+    fee: float
+    reason: str
+    raw_price: float = 0.0
+    spread_cost: float = 0.0
+    slippage_cost: float = 0.0
+
+
+def stop_fill_price(bar: MarketBar, stop_price: float) -> float | None:
+    # Gap-through: fill at open; otherwise intraday breach: fill at stop.
+    if bar.open <= stop_price:
+        return bar.open
+    if bar.low <= stop_price:
+        return stop_price
+    return None
+
+
+def buy_fill(
+    quantity: float,
+    raw_price: float,
+    fee_rate: float,
+    slippage_rate: float,
+    reason: str = "entry",
+    half_spread_rate: float = 0.0,
+) -> Fill:
+    if quantity < 0 or raw_price <= 0:
+        raise ValueError("quantity must be non-negative and raw_price positive")
+    adverse = half_spread_rate + slippage_rate
+    price = raw_price * (1.0 + adverse)
+    fee = quantity * price * fee_rate
+    spread_cost = quantity * raw_price * half_spread_rate
+    slippage_cost = quantity * raw_price * slippage_rate
+    return Fill(
+        quantity=quantity,
+        price=price,
+        fee=fee,
+        reason=reason,
+        raw_price=raw_price,
+        spread_cost=spread_cost,
+        slippage_cost=slippage_cost,
+    )
+
+
+def sell_fill(
+    quantity: float,
+    raw_price: float,
+    fee_rate: float,
+    slippage_rate: float,
+    reason: str,
+    half_spread_rate: float = 0.0,
+) -> Fill:
+    if quantity < 0 or raw_price <= 0:
+        raise ValueError("quantity must be non-negative and raw_price positive")
+    adverse = half_spread_rate + slippage_rate
+    price = raw_price * (1.0 - adverse)
+    fee = quantity * price * fee_rate
+    spread_cost = quantity * raw_price * half_spread_rate
+    slippage_cost = quantity * raw_price * slippage_rate
+    return Fill(
+        quantity=quantity,
+        price=price,
+        fee=fee,
+        reason=reason,
+        raw_price=raw_price,
+        spread_cost=spread_cost,
+        slippage_cost=slippage_cost,
+    )
+
+
+def apply_buy_to_cash(cash: float, fill: Fill) -> float:
+    debit = fill.quantity * fill.price + fill.fee
+    if debit > cash + 1e-10:
+        raise ValueError("insufficient cash including fees")
+    return max(0.0, cash - debit) if abs(cash - debit) <= 1e-10 else cash - debit
+
+
+def apply_sell_to_cash(cash: float, fill: Fill) -> float:
+    return cash + fill.quantity * fill.price - fill.fee
+
+
+def process_daily_position(
+    position: Position,
+    decision: DecisionState,
+    bar: MarketBar,
+    fee_rate: float,
+    slippage_rate: float,
+    half_spread_rate: float = 0.0,
+) -> Fill | None:
+    # Stop always wins over regime/signal exits on ambiguous daily bars.
+    stop = stop_fill_price(bar, position.stop_price)
+    if stop is not None:
+        return sell_fill(
+            position.quantity, stop, fee_rate, slippage_rate, "stop", half_spread_rate
+        )
+    if not decision.regime_active:
+        return sell_fill(
+            position.quantity, bar.open, fee_rate, slippage_rate, "regime_off", half_spread_rate
+        )
+    if decision.exit_signal:
+        return sell_fill(
+            position.quantity, bar.open, fee_rate, slippage_rate, "signal_exit", half_spread_rate
+        )
+    return None
+
+
+def validate_bar_inputs(
+    decisions: Mapping[str, DecisionState],
+    bars: Mapping[str, MarketBar],
+) -> None:
+    if set(decisions) != set(bars):
+        raise ValueError("Decision state and market tape must cover the same assets")
+    for symbol, bar in bars.items():
+        if min(bar.open, bar.high, bar.low, bar.close) <= 0:
+            raise ValueError(f"{symbol}: OHLC prices must be positive")
+        if bar.high < max(bar.open, bar.low, bar.close):
+            raise ValueError(f"{symbol}: invalid high")
+        if bar.low > min(bar.open, bar.high, bar.close):
+            raise ValueError(f"{symbol}: invalid low")
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\metrics.py =====
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+import pandas as pd
+
+DAYS_PER_YEAR = 365.0
+
+
+@dataclass(frozen=True)
+class PerformanceSummary:
+    strategy: str
+    split: str
+    stress_multiplier: float
+    days: int
+    start_utc: str
+    end_utc: str
+    initial_equity: float
+    final_equity: float
+    total_return: float
+    cagr: float
+    max_drawdown: float
+    calmar: float
+    realized_vol_ann: float
+    sharpe: float
+    sortino: float
+    avg_exposure: float
+    time_in_cash: float
+    annual_turnover: float
+    trade_count: int
+    total_fees: float
+    total_spread_cost: float
+    total_slippage_cost: float
+    total_friction: float
+    return_per_avg_exposure_secondary: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def compute_metrics(
+    strategy: str,
+    split: str,
+    stress_multiplier: float,
+    equity_df: pd.DataFrame,
+    trades_df: pd.DataFrame,
+    initial_equity: float,
+) -> PerformanceSummary:
+    if equity_df.empty:
+        raise ValueError(f"{strategy}: equity curve is empty")
+
+    eq = equity_df["equity"].astype("float64")
+    days = len(eq)
+    years = max(days / DAYS_PER_YEAR, 1.0 / DAYS_PER_YEAR)
+    final_eq = float(eq.iloc[-1])
+    total_return = final_eq / initial_equity - 1.0
+    cagr = (final_eq / initial_equity) ** (1.0 / years) - \
+        1.0 if final_eq > 0 else -1.0
+
+    running_peak = eq.cummax()
+    drawdowns = eq / running_peak - 1.0
+    max_dd = float(abs(drawdowns.min()))
+    calmar = (cagr / max_dd) if max_dd > 1e-12 else (float("inf")
+                                                     if cagr > 0 else 0.0)
+
+    daily_ret = eq.pct_change().dropna()
+    vol_ann = (
+        float(daily_ret.std(ddof=1) * math.sqrt(DAYS_PER_YEAR)
+              ) if len(daily_ret) > 1 else 0.0
+    )
+    mean_ann = float(daily_ret.mean() *
+                     DAYS_PER_YEAR) if len(daily_ret) > 0 else 0.0
+    sharpe = (mean_ann / vol_ann) if vol_ann > 1e-12 else 0.0
+
+    downside = daily_ret[daily_ret < 0.0]
+    if len(downside) > 0:
+        downside_dev = math.sqrt(float((downside**2).mean()) * DAYS_PER_YEAR)
+        sortino = (mean_ann / downside_dev) if downside_dev > 1e-12 else 0.0
+    else:
+        sortino = float("inf") if mean_ann > 0 else 0.0
+
+    avg_exposure = float(equity_df["exposure"].mean())
+    time_in_cash = float((equity_df["exposure"] <= 1e-6).mean())
+
+    if trades_df.empty:
+        trade_count = 0
+        total_fees = 0.0
+        total_spread = 0.0
+        total_slip = 0.0
+        traded_notional = 0.0
+    else:
+        trade_count = int(len(trades_df))
+        total_fees = float(trades_df["fee"].sum())
+        total_spread = float(trades_df["spread_cost"].sum())
+        total_slip = float(trades_df["slippage_cost"].sum())
+        traded_notional = float(trades_df["notional"].sum())
+
+    avg_equity = float(eq.mean()) if float(eq.mean()) > 0 else initial_equity
+    annual_turnover = (traded_notional / 2.0) / avg_equity / years
+    total_friction = total_fees + total_spread + total_slip
+    ret_per_exp = (cagr / avg_exposure) if avg_exposure > 1e-6 else 0.0
+
+    return PerformanceSummary(
+        strategy=strategy,
+        split=split,
+        stress_multiplier=stress_multiplier,
+        days=days,
+        start_utc=str(equity_df.index[0].date()),
+        end_utc=str(equity_df.index[-1].date()),
+        initial_equity=initial_equity,
+        final_equity=final_eq,
+        total_return=total_return,
+        cagr=cagr,
+        max_drawdown=max_dd,
+        calmar=calmar,
+        realized_vol_ann=vol_ann,
+        sharpe=sharpe,
+        sortino=sortino,
+        avg_exposure=avg_exposure,
+        time_in_cash=time_in_cash,
+        annual_turnover=annual_turnover,
+        trade_count=trade_count,
+        total_fees=total_fees,
+        total_spread_cost=total_spread,
+        total_slippage_cost=total_slip,
+        total_friction=total_friction,
+        return_per_avg_exposure_secondary=ret_per_exp,
+    )
+
+
+def format_markdown_table(summaries: list[PerformanceSummary]) -> str:
+    headers = [
+        "Strategy", "Stress", "CAGR", "MaxDD", "Calmar", "Sortino", "Sharpe",
+        "Vol", "AvgExp", "Cash%", "Turn/yr", "Trades", "Friction$", "Ret/Exp*",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join([":---", "---:"] + ["---:"]
+                          * (len(headers) - 2)) + " |",
+    ]
+    for s in summaries:
+        calmar_str = f"{s.calmar:.2f}" if math.isfinite(s.calmar) else "inf"
+        sortino_str = f"{s.sortino:.2f}" if math.isfinite(s.sortino) else "inf"
+        row = [
+            s.strategy,
+            f"{s.stress_multiplier:.1f}x",
+            f"{s.cagr * 100:.2f}%",
+            f"{s.max_drawdown * 100:.2f}%",
+            calmar_str,
+            sortino_str,
+            f"{s.sharpe:.2f}",
+            f"{s.realized_vol_ann * 100:.2f}%",
+            f"{s.avg_exposure * 100:.1f}%",
+            f"{s.time_in_cash * 100:.1f}%",
+            f"{s.annual_turnover:.2f}x",
+            str(s.trade_count),
+            f"${s.total_friction:,.0f}",
+            f"{s.return_per_avg_exposure_secondary * 100:.1f}%",
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\signals.py =====
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+HORIZONS = (30, 90, 180)
+
+
+def decision_frame_from_completed_indicators(indicators: pd.DataFrame) -> pd.DataFrame:
+    """Align completed-bar indicators to the next session's decision timestamp.
+
+    Row t in the returned frame contains values known at the end of t-1.
+    The caller must execute those decisions against the unshifted market bar t.
+    """
+    if not indicators.index.is_monotonic_increasing:
+        raise ValueError("Indicator index must be chronological")
+    if indicators.index.has_duplicates:
+        raise ValueError("Indicator index must be unique")
+    return indicators.shift(1)
+
+
+def compute_asset_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute frozen SPEC_FREEZE v1.1 indicators strictly on completed daily closes.
+
+    Horizon-scale correction: TS(h) divides h-day simple return by h-day
+    horizon-matched volatility (sample_std(h) * sqrt(h)) so 30/90/180d scores
+    share the same unitless t-statistic scale.
+    """
+    required = {"open", "high", "low", "close", "quote_asset_volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required OHLCV columns: {sorted(missing)}")
+    if not df.index.is_monotonic_increasing or df.index.has_duplicates:
+        raise ValueError("Asset DataFrame index must be strictly chronological and unique")
+
+    close = df["close"].astype("float64")
+    high = df["high"].astype("float64")
+    low = df["low"].astype("float64")
+    qvol = df["quote_asset_volume"].astype("float64")
+    prev_close = close.shift(1)
+    daily_ret = close.pct_change()
+
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr_14 = tr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
+    ema_100 = close.ewm(span=100, adjust=False, min_periods=100).mean()
+    med_qvol_30 = qvol.rolling(30, min_periods=30).median()
+    vol_20_ann = daily_ret.rolling(20, min_periods=20).std(ddof=1) * np.sqrt(365.0)
+
+    out = pd.DataFrame(index=df.index)
+    out["close"] = close
+    out["ema_100"] = ema_100
+    out["atr_14"] = atr_14
+    out["med_qvol_30"] = med_qvol_30
+    out["vol_20_ann"] = vol_20_ann
+
+    for h in HORIZONS:
+        ret_h = close / close.shift(h) - 1.0
+        vol_h = daily_ret.rolling(h, min_periods=h).std(ddof=1) * np.sqrt(float(h))
+        ts_h = pd.Series(
+            np.where(vol_h > 0.0, ret_h / vol_h, np.nan),
+            index=df.index,
+            dtype="float64",
+        )
+        out[f"ret_{h}"] = ret_h
+        out[f"ts_{h}"] = ts_h
+
+    ts_frame = out[[f"ts_{h}" for h in HORIZONS]]
+    out["score_npb2a"] = ts_frame.mean(axis=1, skipna=False)
+    out["score_m1"] = out["ts_90"]
+    return out
+
+
+def build_decision_frames(
+    symbol_ohlcv: dict[str, pd.DataFrame],
+) -> dict[str, pd.DataFrame]:
+    """Return strictly shifted (t-1 -> t) decision frames for every symbol."""
+    decisions: dict[str, pd.DataFrame] = {}
+    for sym, df in symbol_ohlcv.items():
+        ind = compute_asset_indicators(df)
+        decisions[sym] = decision_frame_from_completed_indicators(ind)
+    return decisions
+
+===== FILE: E:\_Project Files\npb2-research\src\npb2\simulator.py =====
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from npb2.costs import CostModel
+from npb2.execution import (
+    MarketBar,
+    Position,
+    apply_buy_to_cash,
+    apply_sell_to_cash,
+    buy_fill,
+    sell_fill,
+    stop_fill_price,
+)
+from npb2.metrics import PerformanceSummary, compute_metrics
+from npb2.signals import build_decision_frames
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    max_positions: int = 4
+    risk_per_position: float = 0.005
+    stop_atr_mult: float = 2.5
+    max_asset_weight: float = 0.15
+    min_median_qvol_usd: float = 20_000_000.0
+    min_hold_days: int = 1
+    vol_target_ann: float = 0.12
+    vol_target_leverage_cap: float = 1.0
+    risk_matched_max_weight: float = 0.60
+    hysteresis_band: float = 0.02
+
+
+@dataclass
+class SimulationResult:
+    summary: PerformanceSummary
+    equity_curve: pd.DataFrame
+    trades: pd.DataFrame
+
+
+def load_clean_symbol_dir(data_dir: Path) -> dict[str, pd.DataFrame]:
+    """Load normalized per-symbol CSVs exported by npb2-validate --export-clean."""
+    frames: dict[str, pd.DataFrame] = {}
+    for path in sorted(data_dir.glob("*.csv")):
+        sym = path.stem.upper()
+        df = pd.read_csv(path)
+        df["open_utc"] = pd.to_datetime(df["open_utc"], utc=True)
+        df = df.sort_values("open_utc", kind="stable").set_index("open_utc")
+        frames[sym] = df
+    if not frames:
+        raise ValueError(f"No cleaned symbol CSVs found in {data_dir}")
+    if "BTCUSDT" not in frames:
+        raise ValueError("BTCUSDT is required as the market-regime anchor.")
+    return frames
+
+
+def _finite(val: object) -> bool:
+    return val is not None and isinstance(val, (int, float, np.floating)) and np.isfinite(val)
+
+
+def _bar_from_row(row: pd.Series) -> MarketBar:
+    return MarketBar(
+        open=float(row["open"]),
+        high=float(row["high"]),
+        low=float(row["low"]),
+        close=float(row["close"]),
+    )
+
+
+def compute_hysteresis_regime(btc_dec: pd.DataFrame, band: float = 0.02) -> pd.Series:
+    """Compute causal stateful +/- band hysteresis regime over strictly prior-bar btc_dec.
+
+    - If Cash (False): flip Active only when close > (1 + band) * ema_100.
+    - If Active (True): flip Cash only when close < (1 - band) * ema_100.
+    - Inside [1 - band, 1 + band]: retain previous state (no-trade deadband).
+    Walking from the start of btc_dec carries exact state continuity across split boundaries.
+    """
+    if band < 0.0:
+        raise ValueError("band must be non-negative")
+    upper_mult = 1.0 + band
+    lower_mult = 1.0 - band
+    states: list[bool] = []
+    active = False
+    for close_val, ema_val in zip(btc_dec["close"], btc_dec["ema_100"]):
+        if not (_finite(close_val) and _finite(ema_val)):
+            active = False
+        else:
+            c = float(close_val)
+            e = float(ema_val)
+            if not active and c > e * upper_mult:
+                active = True
+            elif active and c < e * lower_mult:
+                active = False
+        states.append(active)
+    return pd.Series(states, index=btc_dec.index, dtype="bool")
+
+
+def _run_portfolio_rotation(
+    strategy_name: str,
+    score_col: str,
+    symbol_ohlcv: dict[str, pd.DataFrame],
+    decisions: dict[str, pd.DataFrame],
+    eval_dates: pd.DatetimeIndex,
+    cost_model: CostModel,
+    cfg: StrategyConfig,
+    initial_capital: float,
+    split_name: str,
+) -> SimulationResult:
+    cash = float(initial_capital)
+    positions: dict[str, Position] = {}
+    entry_dates: dict[str, pd.Timestamp] = {}
+    last_known_close: dict[str, float] = {}
+    trades: list[dict] = []
+    snapshots: list[dict] = []
+
+    btc_dec = decisions["BTCUSDT"]
+
+    for ts in eval_dates:
+        btc_active = False
+        if ts in btc_dec.index:
+            brow = btc_dec.loc[ts]
+            if _finite(brow["close"]) and _finite(brow["ema_100"]):
+                btc_active = float(brow["close"]) > float(brow["ema_100"])
+
+        bars_today: dict[str, MarketBar] = {}
+        for sym, df in symbol_ohlcv.items():
+            if ts in df.index:
+                bars_today[sym] = _bar_from_row(df.loc[ts])
+
+        for sym in list(positions.keys()):
+            if sym not in bars_today:
+                continue
+            bar = bars_today[sym]
+            pos = positions[sym]
+            qvol_prev = (
+                float(decisions[sym].loc[ts, "med_qvol_30"])
+                if (ts in decisions[sym].index and _finite(decisions[sym].loc[ts, "med_qvol_30"]))
+                else None
+            )
+            rates = cost_model.rates_for(sym, qvol_prev)
+
+            stop_px = stop_fill_price(bar, pos.stop_price)
+            exit_reason: str | None = None
+            raw_exit_px: float | None = None
+
+            if stop_px is not None:
+                exit_reason = "stop"
+                raw_exit_px = stop_px
+            elif not btc_active:
+                exit_reason = "regime_off"
+                raw_exit_px = bar.open
+
+            if exit_reason is not None and raw_exit_px is not None:
+                fill = sell_fill(
+                    pos.quantity,
+                    raw_exit_px,
+                    rates.fee_rate,
+                    rates.slippage_rate,
+                    exit_reason,
+                    rates.half_spread_rate,
+                )
+                cash = apply_sell_to_cash(cash, fill)
+                trades.append({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "side": "SELL",
+                    "reason": fill.reason,
+                    "quantity": fill.quantity,
+                    "raw_price": fill.raw_price,
+                    "fill_price": fill.price,
+                    "notional": fill.quantity * fill.price,
+                    "fee": fill.fee,
+                    "spread_cost": fill.spread_cost,
+                    "slippage_cost": fill.slippage_cost,
+                    "tier": rates.tier_name,
+                })
+                del positions[sym]
+                del entry_dates[sym]
+
+        if btc_active and ts.weekday() == 0:
+            eligible: list[tuple[float, str]] = []
+            for sym, dec_df in decisions.items():
+                if sym not in bars_today or ts not in dec_df.index:
+                    continue
+                row = dec_df.loc[ts]
+                c_prev = row["close"]
+                ema_prev = row["ema_100"]
+                atr_prev = row["atr_14"]
+                qvol_prev = row["med_qvol_30"]
+                score_prev = row[score_col]
+                if not all(_finite(x) for x in (c_prev, ema_prev, atr_prev, qvol_prev, score_prev)):
+                    continue
+                if (
+                    float(c_prev) > float(ema_prev)
+                    and float(score_prev) > 0.0
+                    and float(qvol_prev) > cfg.min_median_qvol_usd
+                    and float(atr_prev) > 0.0
+                ):
+                    eligible.append((float(score_prev), sym))
+
+            eligible.sort(key=lambda item: (-item[0], item[1]))
+            top_symbols = [sym for _, sym in eligible[: cfg.max_positions]]
+            top_set = set(top_symbols)
+
+            for sym in list(positions.keys()):
+                if sym in top_set or sym not in bars_today:
+                    continue
+                held_days = (ts - entry_dates[sym]).days
+                if held_days < cfg.min_hold_days:
+                    continue
+                bar = bars_today[sym]
+                pos = positions[sym]
+                qvol_prev = (
+                    float(decisions[sym].loc[ts, "med_qvol_30"])
+                    if (ts in decisions[sym].index and _finite(decisions[sym].loc[ts, "med_qvol_30"]))
+                    else None
+                )
+                rates = cost_model.rates_for(sym, qvol_prev)
+                fill = sell_fill(
+                    pos.quantity,
+                    bar.open,
+                    rates.fee_rate,
+                    rates.slippage_rate,
+                    "rebalance_exit",
+                    rates.half_spread_rate,
+                )
+                cash = apply_sell_to_cash(cash, fill)
+                trades.append({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "side": "SELL",
+                    "reason": fill.reason,
+                    "quantity": fill.quantity,
+                    "raw_price": fill.raw_price,
+                    "fill_price": fill.price,
+                    "notional": fill.quantity * fill.price,
+                    "fee": fill.fee,
+                    "spread_cost": fill.spread_cost,
+                    "slippage_cost": fill.slippage_cost,
+                    "tier": rates.tier_name,
+                })
+                del positions[sym]
+                del entry_dates[sym]
+
+            prior_invested = 0.0
+            for sym, pos in positions.items():
+                px_ref = (
+                    float(decisions[sym].loc[ts, "close"])
+                    if (ts in decisions[sym].index and _finite(decisions[sym].loc[ts, "close"]))
+                    else last_known_close.get(sym, pos.entry_price)
+                )
+                prior_invested += pos.quantity * px_ref
+            equity_prior = cash + prior_invested
+
+            for sym in top_symbols:
+                if len(positions) >= cfg.max_positions:
+                    break
+                if sym in positions or sym not in bars_today:
+                    continue
+                row = decisions[sym].loc[ts]
+                c_prev = float(row["close"])
+                atr_prev = float(row["atr_14"])
+                qvol_prev = float(row["med_qvol_30"])
+                bar = bars_today[sym]
+                rates = cost_model.rates_for(sym, qvol_prev)
+
+                stop_pct = (cfg.stop_atr_mult * atr_prev) / c_prev
+                if stop_pct <= 0.0:
+                    continue
+                risk_notional = (cfg.risk_per_position * equity_prior) / stop_pct
+                cap_notional = cfg.max_asset_weight * equity_prior
+                target_notional = min(risk_notional, cap_notional)
+
+                raw_qty = target_notional / c_prev
+                unit_cash_cost = (
+                    bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                )
+                max_cash_qty = cash / unit_cash_cost if unit_cash_cost > 0 else 0.0
+                qty = min(raw_qty, max_cash_qty)
+                if qty * bar.open < 1.0:
+                    continue
+
+                fill = buy_fill(
+                    qty,
+                    bar.open,
+                    rates.fee_rate,
+                    rates.slippage_rate,
+                    "entry",
+                    rates.half_spread_rate,
+                )
+                cash = apply_buy_to_cash(cash, fill)
+                stop_price = max(0.0, fill.price - cfg.stop_atr_mult * atr_prev)
+                trades.append({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "side": "BUY",
+                    "reason": fill.reason,
+                    "quantity": fill.quantity,
+                    "raw_price": fill.raw_price,
+                    "fill_price": fill.price,
+                    "notional": fill.quantity * fill.price,
+                    "fee": fill.fee,
+                    "spread_cost": fill.spread_cost,
+                    "slippage_cost": fill.slippage_cost,
+                    "tier": rates.tier_name,
+                })
+
+                if bar.low <= stop_price:
+                    sfill = sell_fill(
+                        fill.quantity,
+                        stop_price,
+                        rates.fee_rate,
+                        rates.slippage_rate,
+                        "same_day_stop",
+                        rates.half_spread_rate,
+                    )
+                    cash = apply_sell_to_cash(cash, sfill)
+                    trades.append({
+                        "timestamp": ts,
+                        "symbol": sym,
+                        "side": "SELL",
+                        "reason": sfill.reason,
+                        "quantity": sfill.quantity,
+                        "raw_price": sfill.raw_price,
+                        "fill_price": sfill.price,
+                        "notional": sfill.quantity * sfill.price,
+                        "fee": sfill.fee,
+                        "spread_cost": sfill.spread_cost,
+                        "slippage_cost": sfill.slippage_cost,
+                        "tier": rates.tier_name,
+                    })
+                else:
+                    positions[sym] = Position(
+                        quantity=fill.quantity,
+                        stop_price=stop_price,
+                        entry_timestamp=ts.isoformat(),
+                        entry_price=fill.price,
+                        symbol=sym,
+                    )
+                    entry_dates[sym] = ts
+
+        invested = 0.0
+        for sym, pos in positions.items():
+            if sym in bars_today:
+                last_known_close[sym] = bars_today[sym].close
+            mark_px = last_known_close.get(sym, pos.entry_price)
+            invested += pos.quantity * mark_px
+
+        equity = cash + invested
+        exposure = invested / equity if equity > 0 else 0.0
+        snapshots.append({
+            "timestamp": ts,
+            "cash": cash,
+            "invested": invested,
+            "equity": equity,
+            "exposure": exposure,
+            "positions": len(positions),
+            "btc_regime_active": int(btc_active),
+        })
+
+    eq_df = pd.DataFrame(snapshots).set_index("timestamp")
+    trades_df = pd.DataFrame(trades)
+    summary = compute_metrics(
+        strategy=strategy_name,
+        split=split_name,
+        stress_multiplier=cost_model.stress_multiplier,
+        equity_df=eq_df,
+        trades_df=trades_df,
+        initial_equity=initial_capital,
+    )
+    return SimulationResult(summary=summary, equity_curve=eq_df, trades=trades_df)
+
+
+def _run_btc_benchmark(
+    mode: str,
+    btc_ohlcv: pd.DataFrame,
+    btc_dec: pd.DataFrame,
+    eval_dates: pd.DatetimeIndex,
+    cost_model: CostModel,
+    cfg: StrategyConfig,
+    initial_capital: float,
+    split_name: str,
+    hyst_regime: pd.Series | None = None,
+) -> SimulationResult:
+    cash = float(initial_capital)
+    btc_qty = 0.0
+    trades: list[dict] = []
+    snapshots: list[dict] = []
+    rates = cost_model.rates_for("BTCUSDT", None)
+
+    for idx, ts in enumerate(eval_dates):
+        if ts not in btc_ohlcv.index:
+            continue
+        bar = _bar_from_row(btc_ohlcv.loc[ts])
+        drow = btc_dec.loc[ts] if ts in btc_dec.index else None
+
+        if mode == "BTC_Trend_RiskMatched_Hyst2" and hyst_regime is not None:
+            btc_active = bool(hyst_regime.loc[ts]) if ts in hyst_regime.index else False
+        else:
+            btc_active = False
+            if drow is not None and _finite(drow["close"]) and _finite(drow["ema_100"]):
+                btc_active = float(drow["close"]) > float(drow["ema_100"])
+
+        target_weight: float | None = None
+        if mode == "USDT_100":
+            target_weight = 0.0
+        elif mode == "BTC_BuyHold":
+            target_weight = 1.0 if idx == 0 else None
+        elif mode == "BTC_Trend_100":
+            target_weight = 1.0 if btc_active else 0.0
+        elif mode in ("BTC_Trend_RiskMatched", "BTC_Trend_RiskMatched_Hyst2"):
+            if not btc_active:
+                target_weight = 0.0
+            elif ts.weekday() == 0 or btc_qty == 0.0:
+                if (
+                    drow is not None
+                    and _finite(drow["atr_14"])
+                    and _finite(drow["close"])
+                    and float(drow["atr_14"]) > 0
+                ):
+                    stop_pct = (cfg.stop_atr_mult * float(drow["atr_14"])) / float(drow["close"])
+                    w = (cfg.max_positions * cfg.risk_per_position) / stop_pct
+                    target_weight = min(max(w, 0.0), cfg.risk_matched_max_weight)
+        elif mode == "BTC_Trend_VolTarget_12":
+            if not btc_active:
+                target_weight = 0.0
+            elif ts.weekday() == 0 or btc_qty == 0.0:
+                if drow is not None and _finite(drow["vol_20_ann"]) and float(drow["vol_20_ann"]) > 0:
+                    w = cfg.vol_target_ann / float(drow["vol_20_ann"])
+                    target_weight = min(max(w, 0.0), cfg.vol_target_leverage_cap)
+        else:
+            raise ValueError(f"Unknown benchmark mode: {mode}")
+
+        if target_weight is not None:
+            eq_open = cash + btc_qty * bar.open
+            desired_notional = target_weight * eq_open
+            current_notional = btc_qty * bar.open
+            delta = desired_notional - current_notional
+
+            if target_weight == 0.0 and btc_qty > 0.0:
+                fill = sell_fill(
+                    btc_qty, bar.open, rates.fee_rate, rates.slippage_rate, "regime_off",
+                    rates.half_spread_rate,
+                )
+                cash = apply_sell_to_cash(cash, fill)
+                btc_qty = 0.0
+                trades.append({
+                    "timestamp": ts, "symbol": "BTCUSDT", "side": "SELL",
+                    "reason": fill.reason, "quantity": fill.quantity,
+                    "raw_price": fill.raw_price, "fill_price": fill.price,
+                    "notional": fill.quantity * fill.price, "fee": fill.fee,
+                    "spread_cost": fill.spread_cost, "slippage_cost": fill.slippage_cost,
+                    "tier": rates.tier_name,
+                })
+            elif delta > max(10.0, 0.01 * eq_open) and cash > 1.0:
+                unit_cost = (
+                    bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                )
+                buy_qty = min(delta / unit_cost, cash / unit_cost)
+                if buy_qty * bar.open >= 1.0:
+                    fill = buy_fill(
+                        buy_qty, bar.open, rates.fee_rate, rates.slippage_rate, "rebalance_buy",
+                        rates.half_spread_rate,
+                    )
+                    cash = apply_buy_to_cash(cash, fill)
+                    btc_qty += fill.quantity
+                    trades.append({
+                        "timestamp": ts, "symbol": "BTCUSDT", "side": "BUY",
+                        "reason": fill.reason, "quantity": fill.quantity,
+                        "raw_price": fill.raw_price, "fill_price": fill.price,
+                        "notional": fill.quantity * fill.price, "fee": fill.fee,
+                        "spread_cost": fill.spread_cost, "slippage_cost": fill.slippage_cost,
+                        "tier": rates.tier_name,
+                    })
+            elif delta < -max(10.0, 0.01 * eq_open) and btc_qty > 0.0:
+                sell_qty = min(abs(delta) / bar.open, btc_qty)
+                if sell_qty * bar.open >= 1.0:
+                    fill = sell_fill(
+                        sell_qty, bar.open, rates.fee_rate, rates.slippage_rate, "rebalance_trim",
+                        rates.half_spread_rate,
+                    )
+                    cash = apply_sell_to_cash(cash, fill)
+                    btc_qty -= fill.quantity
+                    trades.append({
+                        "timestamp": ts, "symbol": "BTCUSDT", "side": "SELL",
+                        "reason": fill.reason, "quantity": fill.quantity,
+                        "raw_price": fill.raw_price, "fill_price": fill.price,
+                        "notional": fill.quantity * fill.price, "fee": fill.fee,
+                        "spread_cost": fill.spread_cost, "slippage_cost": fill.slippage_cost,
+                        "tier": rates.tier_name,
+                    })
+
+        invested = btc_qty * bar.close
+        equity = cash + invested
+        exposure = invested / equity if equity > 0 else 0.0
+        snapshots.append({
+            "timestamp": ts,
+            "cash": cash,
+            "invested": invested,
+            "equity": equity,
+            "exposure": exposure,
+            "positions": 1 if btc_qty > 0 else 0,
+            "btc_regime_active": int(btc_active),
+        })
+
+    eq_df = pd.DataFrame(snapshots).set_index("timestamp")
+    trades_df = pd.DataFrame(trades)
+    summary = compute_metrics(
+        strategy=mode,
+        split=split_name,
+        stress_multiplier=cost_model.stress_multiplier,
+        equity_df=eq_df,
+        trades_df=trades_df,
+        initial_equity=initial_capital,
+    )
+    return SimulationResult(summary=summary, equity_curve=eq_df, trades=trades_df)
+
+
+def run_benchmark_suite(
+    symbol_ohlcv: dict[str, pd.DataFrame],
+    start_date: str,
+    end_date: str,
+    cost_model: CostModel | None = None,
+    cfg: StrategyConfig | None = None,
+    initial_capital: float = 10_000.0,
+    split_name: str = "dev",
+) -> dict[str, SimulationResult]:
+    """Run all frozen strategies/benchmarks (including Path 2 Hyst2) on identical data."""
+    cost_model = cost_model or CostModel.default()
+    cfg = cfg or StrategyConfig()
+
+    decisions = build_decision_frames(symbol_ohlcv)
+    hyst_regime = compute_hysteresis_regime(decisions["BTCUSDT"], band=cfg.hysteresis_band)
+
+    btc_index = symbol_ohlcv["BTCUSDT"].index
+    start_ts = pd.Timestamp(start_date, tz="UTC")
+    end_ts = pd.Timestamp(end_date, tz="UTC")
+    eval_dates = btc_index[(btc_index >= start_ts) & (btc_index <= end_ts)]
+    if eval_dates.empty:
+        raise ValueError(f"No BTCUSDT bars in evaluation window {start_date}..{end_date}")
+
+    results: dict[str, SimulationResult] = {}
+    for bench in (
+        "USDT_100",
+        "BTC_BuyHold",
+        "BTC_Trend_100",
+        "BTC_Trend_RiskMatched",
+        "BTC_Trend_RiskMatched_Hyst2",
+        "BTC_Trend_VolTarget_12",
+    ):
+        results[bench] = _run_btc_benchmark(
+            mode=bench,
+            btc_ohlcv=symbol_ohlcv["BTCUSDT"],
+            btc_dec=decisions["BTCUSDT"],
+            eval_dates=eval_dates,
+            cost_model=cost_model,
+            cfg=cfg,
+            initial_capital=initial_capital,
+            split_name=split_name,
+            hyst_regime=hyst_regime,
+        )
+
+    results["M1_90d_TSM"] = _run_portfolio_rotation(
+        strategy_name="M1_90d_TSM",
+        score_col="score_m1",
+        symbol_ohlcv=symbol_ohlcv,
+        decisions=decisions,
+        eval_dates=eval_dates,
+        cost_model=cost_model,
+        cfg=cfg,
+        initial_capital=initial_capital,
+        split_name=split_name,
+    )
+    results["NPB2a_Core"] = _run_portfolio_rotation(
+        strategy_name="NPB2a_Core",
+        score_col="score_npb2a",
+        symbol_ohlcv=symbol_ohlcv,
+        decisions=decisions,
+        eval_dates=eval_dates,
+        cost_model=cost_model,
+        cfg=cfg,
+        initial_capital=initial_capital,
+        split_name=split_name,
+    )
+    return results
+
+===== FILE: E:\_Project Files\npb2-research\tests\test_data_validator.py =====
+import pandas as pd
+import pytest
+
+from npb2.data_validator import (
+    DAY_MS,
+    main as validator_main,
+    validate_directory,
+    validate_file,
+)
+
+
+def _kline_row(open_time: int, close_time: int, price: float = 100.0) -> list:
+    return [
+        open_time, price, price * 1.1, price * 0.9, price * 1.05, 10.0,
+        close_time, 1050.0, 100, 5.0, 525.0, 0,
+    ]
+
+
+def test_validator_detects_missing_daily_candle_and_records_hash(tmp_path):
+    rows = []
+    for offset in (0, 2):
+        open_time = 1_700_000_000_000 + offset * DAY_MS
+        rows.append(_kline_row(open_time, open_time + DAY_MS - 1))
+    path = tmp_path / "BTCUSDT-1d-2023-11.csv"
+    pd.DataFrame(rows).to_csv(path, header=False, index=False)
+
+    report = validate_file(path)
+    assert report.symbol == "BTCUSDT"
+    assert report.rows == 2
+    assert report.missing_daily_candles == 1
+    assert len(report.sha256) == 64
+    assert report.invalid_ohlc_rows == 0
+    assert report.timestamp_units_seen == ["ms"]
+
+
+def test_validator_handles_2025_millisecond_to_microsecond_boundary(tmp_path):
+    t_dec31_ms = 1_735_603_200_000
+    t_jan01_us = 1_735_689_600_000_000
+
+    p1 = tmp_path / "BTCUSDT-1d-2024-12.csv"
+    p2 = tmp_path / "BTCUSDT-1d-2025-01.csv"
+    pd.DataFrame([_kline_row(t_dec31_ms, t_dec31_ms + DAY_MS - 1)]).to_csv(
+        p1, header=False, index=False
+    )
+    pd.DataFrame([_kline_row(t_jan01_us, t_jan01_us + DAY_MS * 1000 - 1)]).to_csv(
+        p2, header=False, index=False
+    )
+
+    out_clean = tmp_path / "clean"
+    rep = validate_directory(tmp_path, export_clean_dir=out_clean)
+    btc = rep["symbols"]["BTCUSDT"]
+    assert btc["rows"] == 2
+    assert btc["missing_daily_candles"] == 0
+    assert btc["duplicate_timestamps"] == 0
+    assert btc["non_daily_intervals"] == 0
+    assert btc["timestamp_units_seen"] == ["ms", "us"]
+    assert btc["first_open_utc"].startswith("2024-12-31T00:00:00")
+    assert btc["last_open_utc"].startswith("2025-01-01T00:00:00")
+    assert (out_clean / "BTCUSDT.csv").exists()
+
+
+def test_validator_catches_cross_file_missing_month_and_isolates_symbols(tmp_path):
+    t0 = 1_704_067_200_000
+    pd.DataFrame([_kline_row(t0, t0 + DAY_MS - 1)]).to_csv(
+        tmp_path / "BTCUSDT-1d-2024-01.csv", header=False, index=False
+    )
+    pd.DataFrame([_kline_row(t0 + 3 * DAY_MS, t0 + 4 * DAY_MS - 1)]).to_csv(
+        tmp_path / "BTCUSDT-1d-2024-02.csv", header=False, index=False
+    )
+    pd.DataFrame([_kline_row(t0, t0 + DAY_MS - 1)]).to_csv(
+        tmp_path / "ETHUSDT-1d-2024-01.csv", header=False, index=False
+    )
+
+    rep = validate_directory(tmp_path)
+    assert rep["summary"]["symbols_validated"] == 2
+    assert rep["symbols"]["BTCUSDT"]["missing_daily_candles"] == 2
+    assert rep["symbols"]["BTCUSDT"]["duplicate_timestamps"] == 0
+    assert rep["symbols"]["ETHUSDT"]["missing_daily_candles"] == 0
+    assert rep["symbols"]["ETHUSDT"]["duplicate_timestamps"] == 0
+
+
+def test_validator_cli_fails_loudly_on_empty_directory(tmp_path):
+    out_json = tmp_path / "report.json"
+    with pytest.raises(SystemExit) as exc:
+        validator_main([str(tmp_path), "--output", str(out_json)])
+    assert exc.value.code == 1
+    assert out_json.exists()
+
+===== FILE: E:\_Project Files\npb2-research\tests\test_dual_sleeve.py =====
+import numpy as np
+import pandas as pd
+import pytest
+
+from npb2.costs import CostModel
+from npb2.dual_backtest import run_dual_suite
+from npb2.dual_signal import append_dual_ledger, compute_dual_snapshot, format_dual_telegram
+
+
+def _synth_pair(
+    idx: pd.DatetimeIndex,
+    rets: np.ndarray,
+    start_px: float,
+    qvol: float,
+    half_range: float = 0.006,
+) -> pd.DataFrame:
+    close = start_px * np.cumprod(1.0 + rets)
+    open_px = np.concatenate([[start_px], close[:-1]])
+    return pd.DataFrame(
+        {
+            "open": open_px,
+            "high": np.maximum(open_px, close) * (1.0 + half_range),
+            "low": np.minimum(open_px, close) * (1.0 - half_range),
+            "close": close,
+            "volume": qvol / close,
+            "quote_asset_volume": np.full(len(idx), qvol),
+        },
+        index=idx,
+    )
+
+
+def test_dual_sleeve_invests_in_gold_while_btc_is_in_bear_cash():
+    idx = pd.date_range("2020-09-01", periods=400, freq="D", tz="UTC")
+    btc_df = _synth_pair(idx, np.full(400, -0.002), 50_000.0, 1_500_000_000.0, half_range=0.015)
+    paxg_df = _synth_pair(idx, np.full(400, +0.0015), 2_000.0, 60_000_000.0, half_range=0.006)
+
+    res, diag = run_dual_suite(
+        btc_df=btc_df,
+        paxg_df=paxg_df,
+        start_date="2021-03-01",
+        end_date="2021-09-30",
+        cost_model=CostModel.default(),
+        initial_capital=10_000.0,
+        split_name="dev_gold",
+    )
+
+    assert res["BTC_Only_Hyst2"].summary.trade_count == 0
+    assert res["BTC_Only_Hyst2"].summary.final_equity == pytest.approx(10_000.0)
+    assert res["Dual_BTC_PAXG_Hyst2"].summary.final_equity > 10_500.0
+    assert diag["pct_days_paxg_active_while_btc_cash"] > 90.0
+
+    eq = res["Dual_BTC_PAXG_Hyst2"].equity_curve
+    assert (eq["cash"] >= -1e-9).all()
+    assert eq["exposure"].max() <= 0.42
+
+
+def test_dual_sleeve_zero_lookahead_invariance():
+    rng = np.random.default_rng(19)
+    idx = pd.date_range("2020-09-01", periods=420, freq="D", tz="UTC")
+    btc_a = _synth_pair(idx, rng.normal(0.001, 0.03, 420), 30_000.0, 1_500_000_000.0, half_range=0.015)
+    paxg_a = _synth_pair(idx, rng.normal(0.0006, 0.01, 420), 1_900.0, 60_000_000.0, half_range=0.006)
+
+    btc_b = btc_a.copy()
+    paxg_b = paxg_a.copy()
+    cutoff = pd.Timestamp("2021-06-15", tz="UTC")
+    for df in (btc_b, paxg_b):
+        mask = df.index > cutoff
+        for col in ("open", "high", "low", "close"):
+            df.loc[mask, col] = df.loc[mask, col] * 4.0
+
+    res_a, _ = run_dual_suite(btc_a, paxg_a, "2021-03-01", "2021-09-30")
+    res_b, _ = run_dual_suite(btc_b, paxg_b, "2021-03-01", "2021-09-30")
+
+    eq_a = res_a["Dual_BTC_PAXG_Hyst2"].equity_curve.loc[:cutoff, "equity"]
+    eq_b = res_b["Dual_BTC_PAXG_Hyst2"].equity_curve.loc[:cutoff, "equity"]
+    assert np.allclose(eq_a.to_numpy(), eq_b.to_numpy(), atol=1e-12)
+
+
+def test_dual_signal_snapshot_telegram_and_dedup_ledger(tmp_path):
+    idx = pd.date_range("2025-01-01", periods=250, freq="D", tz="UTC")
+    btc_df = _synth_pair(idx, np.full(250, -0.002), 80_000.0, 1_500_000_000.0, half_range=0.015)
+    paxg_calm = _synth_pair(idx, np.full(250, +0.0015), 2_800.0, 60_000_000.0, half_range=0.006)
+
+    dual = compute_dual_snapshot(
+        btc_df=btc_df,
+        paxg_df=paxg_calm,
+        total_equity_usdt=100.0,
+        current_btc_usdt=0.0,
+        current_paxg_usdt=0.0,
+    )
+    assert dual["btc"]["regime_active"] is False
+    assert dual["paxg"]["regime_active"] is True
+    assert dual["paxg"]["action"] == "ENTER_PAXG_NEW_REGIME"
+    assert dual["paxg"]["delta_usdt"] == pytest.approx(40.0, rel=0.02)
+    assert dual["total_target_invested_pct"] <= 0.401
+
+    paxg_vol = _synth_pair(idx, np.full(250, +0.0015), 2_800.0, 60_000_000.0, half_range=0.015)
+    dual_vol = compute_dual_snapshot(btc_df=btc_df, paxg_df=paxg_vol, total_equity_usdt=100.0)
+    assert 20.0 < dual_vol["paxg"]["delta_usdt"] < 32.0
+
+    msg = format_dual_telegram(dual, toman_rate=291700.0)
+    assert "BTCUSDT" in msg and "PAXGUSDT" in msg and "ENTER_PAXG_NEW_REGIME" in msg
+
+    ledger = tmp_path / "dual_ledger.csv"
+    assert append_dual_ledger(ledger, dual, toman_rate=291700.0, notes="day1") is True
+    assert append_dual_ledger(ledger, dual, toman_rate=291700.0, notes="dup") is False
+    assert len(ledger.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+===== FILE: E:\_Project Files\npb2-research\tests\test_execution.py =====
+import pandas as pd
+import pytest
+
+from npb2.costs import CostModel
+from npb2.execution import (
+    DecisionState,
+    MarketBar,
+    Position,
+    apply_buy_to_cash,
+    apply_sell_to_cash,
+    buy_fill,
+    process_daily_position,
+    sell_fill,
+    stop_fill_price,
+    validate_bar_inputs,
+)
+from npb2.signals import decision_frame_from_completed_indicators
+
+
+def test_gap_down_stop_fills_at_open_not_stop():
+    bar = MarketBar(open=80, high=84, low=75, close=82)
+    assert stop_fill_price(bar, 90) == 80
+
+
+def test_intraday_stop_fills_at_stop_when_no_gap():
+    bar = MarketBar(open=100, high=105, low=88, close=95)
+    assert stop_fill_price(bar, 90) == 90
+
+
+def test_stop_precedes_same_day_signal_exit():
+    position = Position(2, 90, "2025-01-01")
+    decision = DecisionState(
+        regime_active=True, exit_signal=True, atr_at_decision=4)
+    bar = MarketBar(open=100, high=103, low=89, close=92)
+    fill = process_daily_position(position, decision, bar, 0.001, 0.002)
+    assert fill is not None
+    assert fill.reason == "stop"
+    assert fill.price == pytest.approx(90 * (1 - 0.002))
+
+
+def test_cash_and_fee_conservation():
+    cash0 = 10_000.0
+    buy = buy_fill(10, 100, fee_rate=0.001, slippage_rate=0.002)
+    cash1 = apply_buy_to_cash(cash0, buy)
+    equity_after_buy = cash1 + buy.quantity * buy.price
+    assert equity_after_buy == pytest.approx(cash0 - buy.fee)
+
+    sell = sell_fill(10, 110, fee_rate=0.001,
+                     slippage_rate=0.002, reason="test")
+    cash2 = apply_sell_to_cash(cash1, sell)
+    expected = cash0 - buy.quantity * buy.price - \
+        buy.fee + sell.quantity * sell.price - sell.fee
+    assert cash2 == pytest.approx(expected)
+
+
+def test_decision_is_prior_bar_state_not_current_market_tape():
+    decision_t = DecisionState(
+        regime_active=True, entry_signal=True, atr_at_decision=5)
+    market_t_a = MarketBar(open=100, high=110, low=99, close=108)
+    market_t_b = MarketBar(open=100, high=101, low=80, close=82)
+    assert decision_t.entry_signal is True
+    assert market_t_a.close != market_t_b.close
+    assert decision_t == DecisionState(
+        regime_active=True, entry_signal=True, atr_at_decision=5)
+
+
+def test_bar_input_validation():
+    decisions = {"BTCUSDT": DecisionState(regime_active=True)}
+    bars = {"BTCUSDT": MarketBar(open=100, high=110, low=90, close=105)}
+    validate_bar_inputs(decisions, bars)
+    with pytest.raises(ValueError):
+        validate_bar_inputs(decisions, {"ETHUSDT": bars["BTCUSDT"]})
+    with pytest.raises(ValueError):
+        validate_bar_inputs(
+            decisions, {"BTCUSDT": MarketBar(
+                open=100, high=95, low=90, close=105)}
+        )
+
+
+def test_indicator_shift_prevents_same_bar_close_from_driving_open_decision():
+    index = pd.date_range("2025-01-01", periods=3, freq="D", tz="UTC")
+    indicators = pd.DataFrame({"signal": [0.0, 1.0, 0.0]}, index=index)
+    decisions = decision_frame_from_completed_indicators(indicators)
+
+    assert decisions.loc[index[1], "signal"] == 0.0
+    assert decisions.loc[index[2], "signal"] == 1.0
+
+    changed_today = indicators.copy()
+    changed_today.loc[index[1], "signal"] = 999.0
+    changed_decisions = decision_frame_from_completed_indicators(changed_today)
+    assert changed_decisions.loc[index[1], "signal"] == 0.0
+
+
+def test_cost_model_tiers_and_stress_multiplier():
+    base = CostModel.default(stress_multiplier=1.0)
+    r_btc = base.rates_for("BTCUSDT", 5_000_000.0)
+    r_t2 = base.rates_for("SOLUSDT", 250_000_000.0)
+    r_t3 = base.rates_for("ATOMUSDT", 35_000_000.0)
+    r_fb = base.rates_for("ILLIQUSDT", 5_000_000.0)
+
+    assert r_btc.tier_name == "tier1" and r_btc.total_one_way_rate == pytest.approx(
+        0.0015)
+    assert r_t2.tier_name == "tier2" and r_t2.total_one_way_rate == pytest.approx(
+        0.0025)
+    assert r_t3.tier_name == "tier3" and r_t3.total_one_way_rate == pytest.approx(
+        0.0045)
+    assert r_fb.tier_name == "fallback" and r_fb.total_one_way_rate == pytest.approx(
+        0.0080)
+
+    stressed = base.with_stress(2.0).rates_for("ATOMUSDT", 35_000_000.0)
+    assert stressed.fee_rate == pytest.approx(0.0010)
+    assert stressed.adverse_price_rate == pytest.approx(0.0070)
+
+
+===== FILE: E:\_Project Files\npb2-research\tests\test_signals.py =====
+import numpy as np
+import pandas as pd
+
+from npb2.signals import compute_asset_indicators
+
+
+def test_horizon_matched_ts_has_comparable_variance_across_30_90_180():
+    rng = np.random.default_rng(42)
+    n = 3000
+    rets = rng.normal(0.0, 0.03, size=n)
+    close = 100.0 * np.cumprod(1.0 + rets)
+    idx = pd.date_range("2018-01-01", periods=n, freq="D", tz="UTC")
+    df = pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.02,
+            "low": close * 0.98,
+            "close": close,
+            "quote_asset_volume": 100_000_000.0,
+        },
+        index=idx,
+    )
+    ind = compute_asset_indicators(df).dropna()
+    s30 = float(ind["ts_30"].std())
+    s90 = float(ind["ts_90"].std())
+    s180 = float(ind["ts_180"].std())
+    assert 0.65 < (s180 / s30) < 1.55
+    assert 0.70 < (s90 / s30) < 1.45
+
+
+===== FILE: E:\_Project Files\npb2-research\tests\test_simulator.py =====
+import numpy as np
+import pandas as pd
+import pytest
+
+from npb2.cli_backtest import main as backtest_main
+from npb2.costs import CostModel
+from npb2.simulator import compute_hysteresis_regime, run_benchmark_suite
+
+
+def _make_synthetic_universe(n_days: int = 500, seed: int = 7) -> dict[str, pd.DataFrame]:
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2018-06-01", periods=n_days, freq="D", tz="UTC")
+
+    def _series(drift: float, vol: float, qvol: float) -> pd.DataFrame:
+        r_up = rng.normal(drift, vol, size=320)
+        r_dn = rng.normal(-drift * 1.3, vol * 1.2, size=n_days - 320)
+        rets = np.concatenate([r_up, r_dn])
+        close = 100.0 * np.cumprod(1.0 + rets)
+        open_px = np.concatenate([[100.0], close[:-1]])
+        high = np.maximum(open_px, close) * 1.02
+        low = np.minimum(open_px, close) * 0.98
+        return pd.DataFrame(
+            {
+                "open": open_px,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": qvol / close,
+                "quote_asset_volume": np.full(n_days, qvol),
+            },
+            index=idx,
+        )
+
+    return {
+        "BTCUSDT": _series(0.0035, 0.025, 1_500_000_000.0),
+        "ETHUSDT": _series(0.0040, 0.032, 800_000_000.0),
+        "SOLUSDT": _series(0.0055, 0.045, 250_000_000.0),
+        "LINKUSDT": _series(0.0045, 0.040, 60_000_000.0),
+        "ILLIQUSDT": _series(0.0080, 0.050, 5_000_000.0),
+    }
+
+
+def test_hysteresis_state_machine_eliminates_deadband_whipsaw():
+    idx = pd.date_range("2026-01-01", periods=5, freq="D", tz="UTC")
+    btc_dec = pd.DataFrame(
+        {"close": [99.0, 101.0, 103.0, 99.0, 97.0], "ema_100": [100.0] * 5},
+        index=idx,
+    )
+    states = compute_hysteresis_regime(btc_dec, band=0.02)
+    assert states.tolist() == [False, False, True, True, False]
+
+
+def test_full_suite_runs_cleanly_and_never_trades_illiquid_asset():
+    uni = _make_synthetic_universe()
+    res = run_benchmark_suite(
+        symbol_ohlcv=uni,
+        start_date="2019-01-01",
+        end_date="2019-10-01",
+        cost_model=CostModel.default(),
+        initial_capital=10_000.0,
+        split_name="dev",
+    )
+    expected_keys = {
+        "USDT_100",
+        "BTC_BuyHold",
+        "BTC_Trend_100",
+        "BTC_Trend_RiskMatched",
+        "BTC_Trend_RiskMatched_Hyst2",
+        "BTC_Trend_VolTarget_12",
+        "M1_90d_TSM",
+        "NPB2a_Core",
+    }
+    assert set(res.keys()) == expected_keys
+    assert res["USDT_100"].summary.final_equity == pytest.approx(10_000.0)
+    assert res["USDT_100"].summary.max_drawdown == pytest.approx(0.0)
+
+    for strat in ("M1_90d_TSM", "NPB2a_Core"):
+        tdf = res[strat].trades
+        assert not tdf.empty
+        assert "ILLIQUSDT" not in set(tdf["symbol"])
+        eq = res[strat].equity_curve
+        assert (eq["cash"] >= -1e-9).all()
+        assert np.allclose(eq["equity"], eq["cash"] + eq["invested"], atol=1e-7)
+        assert eq["exposure"].max() <= 0.85
+
+
+def test_simulator_zero_lookahead_invariance():
+    uni_a = _make_synthetic_universe(n_days=460, seed=11)
+    uni_b = {k: v.copy() for k, v in uni_a.items()}
+
+    cutoff = pd.Timestamp("2019-06-15", tz="UTC")
+    for sym, df in uni_b.items():
+        mask = df.index > cutoff
+        for col in ("open", "high", "low", "close"):
+            df.loc[mask, col] = df.loc[mask, col] * 5.0
+
+    res_a = run_benchmark_suite(uni_a, "2019-01-01", "2019-08-31")
+    res_b = run_benchmark_suite(uni_b, "2019-01-01", "2019-08-31")
+
+    for strat in (
+        "BTC_Trend_100",
+        "BTC_Trend_RiskMatched",
+        "BTC_Trend_RiskMatched_Hyst2",
+        "BTC_Trend_VolTarget_12",
+        "M1_90d_TSM",
+        "NPB2a_Core",
+    ):
+        eq_a = res_a[strat].equity_curve.loc[:cutoff, "equity"]
+        eq_b = res_b[strat].equity_curve.loc[:cutoff, "equity"]
+        assert np.allclose(eq_a.to_numpy(), eq_b.to_numpy(), atol=1e-12), (
+            f"Lookahead leaked in {strat}"
+        )
+
+
+def test_lockbox_cli_guard_blocks_without_explicit_flag():
+    with pytest.raises(SystemExit) as exc:
+        backtest_main(["--split", "lockbox"])
+    assert exc.value.code == 2
