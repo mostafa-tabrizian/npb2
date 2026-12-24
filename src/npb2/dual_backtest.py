@@ -19,6 +19,13 @@ from npb2.execution import (
 from npb2.metrics import PerformanceSummary, compute_metrics, format_markdown_table
 from npb2.signals import compute_asset_indicators, decision_frame_from_completed_indicators
 from npb2.simulator import compute_hysteresis_regime
+from npb2.core_strategy import (
+    SleeveSpec,
+    compute_core_indicators,
+    compute_hysteresis_regime,
+    compute_target_weight,
+    is_finite as _finite,
+)
 
 # PAXGUSDT listed on Binance Spot on 2020-08-28 -> 2021-03-01 guarantees full 180d warmup
 DUAL_SPLITS: dict[str, tuple[str, str]] = {
@@ -29,25 +36,11 @@ DUAL_SPLITS: dict[str, tuple[str, str]] = {
 }
 
 
-@dataclass(frozen=True)
-class SleeveSpec:
-    symbol: str
-    risk_budget: float
-    max_weight: float
-    hysteresis_band: float = 0.02
-    stop_atr_mult: float = 2.5
-    rebalance_band_pct: float = 0.01
-
-
 @dataclass
 class DualSimulationResult:
     summary: PerformanceSummary
     equity_curve: pd.DataFrame
     trades: pd.DataFrame
-
-
-def _finite(val: object) -> bool:
-    return val is not None and isinstance(val, (int, float, np.floating)) and np.isfinite(val)
 
 
 def _load_symbol_csv(path: Path) -> pd.DataFrame:
@@ -89,7 +82,8 @@ def simulate_multi_sleeve_hyst(
     - Total spot weight is strictly capped <= 1.0 (sum of sleeve max_weights <= 1.0).
     """
     if sum(s.max_weight for s in sleeves) > 1.0 + 1e-9:
-        raise ValueError("Sum of sleeve max_weights must not exceed 1.0 (spot only, 0x leverage).")
+        raise ValueError(
+            "Sum of sleeve max_weights must not exceed 1.0 (spot only, 0x leverage).")
 
     cash = float(initial_capital)
     qtys: dict[str, float] = {s.symbol: 0.0 for s in sleeves}
@@ -106,7 +100,9 @@ def simulate_multi_sleeve_hyst(
                 bars_today[sym] = _bar_from_row(df.loc[ts])
 
         open_invested = sum(
-            qty * (bars_today[sym].open if sym in bars_today else last_close.get(sym, 0.0))
+            qty *
+            (bars_today[sym].open if sym in bars_today else last_close.get(
+                sym, 0.0))
             for sym, qty in qtys.items()
         )
         eq_open = cash + open_invested
@@ -124,7 +120,8 @@ def simulate_multi_sleeve_hyst(
                     else None
                 )
                 rates = cost_model.rates_for(sym, qvol_prev)
-                unit_cost = bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                unit_cost = bar.open * \
+                    (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
                 buy_qty = cash / unit_cost
                 fill = buy_fill(
                     buy_qty, bar.open, rates.fee_rate, rates.slippage_rate, "buy_hold",
@@ -159,9 +156,13 @@ def simulate_multi_sleeve_hyst(
                         and _finite(drow["close"])
                         and float(drow["atr_14"]) > 0.0
                     ):
-                        stop_pct = (sl.stop_atr_mult * float(drow["atr_14"])) / float(drow["close"])
-                        w = sl.risk_budget / stop_pct if stop_pct > 0.0 else 0.0
-                        desired_weights[sym] = min(max(w, 0.0), sl.max_weight)
+                        desired_weights[sym] = compute_target_weight(
+                            close=float(drow["close"]),
+                            atr_14=float(drow["atr_14"]),
+                            risk_budget=sl.risk_budget,
+                            stop_atr_mult=sl.stop_atr_mult,
+                            max_weight=sl.max_weight,
+                        )
                     else:
                         desired_weights[sym] = None
                 else:
@@ -235,7 +236,8 @@ def simulate_multi_sleeve_hyst(
                 delta = des_notional - cur_notional
 
                 if delta > max(10.0, sl.rebalance_band_pct * eq_open):
-                    unit_cost = bar.open * (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
+                    unit_cost = bar.open * \
+                        (1.0 + rates.adverse_price_rate) * (1.0 + rates.fee_rate)
                     buy_qty = min(delta / unit_cost, cash / unit_cost)
                     if buy_qty * bar.open >= 1.0:
                         reason = "entry" if qtys[sym] <= 1e-12 else "rebalance_buy"
@@ -304,7 +306,8 @@ def run_dual_suite(
     cost_model = cost_model or CostModel.default()
     ohlcv_map = {"BTCUSDT": btc_df, "PAXGUSDT": paxg_df}
     decisions_map = {
-        sym: decision_frame_from_completed_indicators(compute_asset_indicators(df))
+        sym: decision_frame_from_completed_indicators(
+            compute_core_indicators(df))
         for sym, df in ohlcv_map.items()
     }
     regimes_map = {
@@ -317,7 +320,8 @@ def run_dual_suite(
     end_ts = pd.Timestamp(end_date, tz="UTC")
     eval_dates = common_idx[(common_idx >= start_ts) & (common_idx <= end_ts)]
     if eval_dates.empty:
-        raise ValueError(f"No overlapping BTCUSDT/PAXGUSDT bars in {start_date}..{end_date}")
+        raise ValueError(
+            f"No overlapping BTCUSDT/PAXGUSDT bars in {start_date}..{end_date}")
 
     btc_sl = SleeveSpec("BTCUSDT", btc_risk_budget, btc_max_weight)
     paxg_sl = SleeveSpec("PAXGUSDT", paxg_risk_budget, paxg_max_weight)
@@ -340,22 +344,26 @@ def run_dual_suite(
             eval_dates, cost_model, initial_capital, split_name,
         ),
         "PAXG_Only_Hyst2": simulate_multi_sleeve_hyst(
-            "PAXG_Only_Hyst2", [paxg_sl], ohlcv_map, decisions_map, regimes_map,
+            "PAXG_Only_Hyst2", [
+                paxg_sl], ohlcv_map, decisions_map, regimes_map,
             eval_dates, cost_model, initial_capital, split_name,
         ),
         "Dual_BTC_PAXG_Hyst2": simulate_multi_sleeve_hyst(
-            "Dual_BTC_PAXG_Hyst2", [btc_sl, paxg_sl], ohlcv_map, decisions_map, regimes_map,
+            "Dual_BTC_PAXG_Hyst2", [
+                btc_sl, paxg_sl], ohlcv_map, decisions_map, regimes_map,
             eval_dates, cost_model, initial_capital, split_name,
         ),
     }
 
     btc_r = btc_df["close"].pct_change().reindex(eval_dates).dropna()
     paxg_r = paxg_df["close"].pct_change().reindex(btc_r.index).dropna()
-    aligned = pd.concat([btc_r.rename("btc"), paxg_r.rename("paxg")], axis=1).dropna()
+    aligned = pd.concat(
+        [btc_r.rename("btc"), paxg_r.rename("paxg")], axis=1).dropna()
     corr_all = float(aligned["btc"].corr(aligned["paxg"]))
     crash_days = aligned[aligned["btc"] <= -0.05]
     corr_crash = (
-        float(crash_days["btc"].corr(crash_days["paxg"])) if len(crash_days) >= 3 else float("nan")
+        float(crash_days["btc"].corr(crash_days["paxg"])) if len(
+            crash_days) >= 3 else float("nan")
     )
 
     btc_act = regimes_map["BTCUSDT"].reindex(eval_dates).fillna(False)
@@ -377,8 +385,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Backtest independent 2-sleeve Spot Trend Portfolio: BTCUSDT (60% cap) + PAXGUSDT (40% cap)."
     )
-    parser.add_argument("--data-dir", type=Path, default=Path("data/processed/symbols"))
-    parser.add_argument("--costs-config", type=Path, default=Path("config/costs.json"))
+    parser.add_argument("--data-dir", type=Path,
+                        default=Path("data/processed/symbols"))
+    parser.add_argument("--costs-config", type=Path,
+                        default=Path("config/costs.json"))
     parser.add_argument(
         "--split",
         choices=list(DUAL_SPLITS.keys()),
@@ -390,7 +400,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--paxg-risk-budget", type=float, default=0.02)
     parser.add_argument("--paxg-max-weight", type=float, default=0.40)
     parser.add_argument("--initial-capital", type=float, default=10_000.0)
-    parser.add_argument("--output-dir", type=Path, default=Path("results/dual_btc_paxg"))
+    parser.add_argument("--output-dir", type=Path,
+                        default=Path("results/dual_btc_paxg"))
     args = parser.parse_args(argv)
 
     start_date, end_date = DUAL_SPLITS[args.split]
@@ -398,7 +409,8 @@ def main(argv: list[str] | None = None) -> None:
     paxg_df = _load_symbol_csv(args.data_dir / "PAXGUSDT.csv")
 
     ccfg = json.loads(args.costs_config.read_text(encoding="utf-8"))
-    multipliers = [float(x) for x in ccfg["sensitivity"]["spread_slippage_multipliers"]]
+    multipliers = [float(x) for x in ccfg["sensitivity"]
+                   ["spread_slippage_multipliers"]]
     base_cost = CostModel.from_json(args.costs_config, stress_multiplier=1.0)
 
     all_summaries: list[PerformanceSummary] = []
@@ -434,7 +446,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if base_results is not None:
         pd.DataFrame(
-            {name: r.equity_curve["equity"] for name, r in base_results.items()}
+            {name: r.equity_curve["equity"]
+                for name, r in base_results.items()}
         ).to_csv(args.output_dir / f"dual_{args.split}_equity_curves.csv")
         tframes = []
         for name, r in base_results.items():
@@ -447,7 +460,8 @@ def main(argv: list[str] | None = None) -> None:
                 args.output_dir / f"dual_{args.split}_trades.csv", index=False
             )
 
-    base_sums = [s for s in all_summaries if abs(s.stress_multiplier - 1.0) < 1e-9]
+    base_sums = [s for s in all_summaries if abs(
+        s.stress_multiplier - 1.0) < 1e-9]
     stress_sums = [
         s for s in all_summaries
         if s.strategy in {"BTC_Only_Hyst2", "PAXG_Only_Hyst2", "Dual_BTC_PAXG_Hyst2"}

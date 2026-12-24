@@ -1,25 +1,34 @@
 from __future__ import annotations
-import html
-import urllib.request
-import statistics
-import json
 
 import argparse
-import csv
+import html
+import json
 import os
+import statistics
 import sys
+import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 
+from npb2.core_strategy import (
+    DUST_USD,
+    apply_dual_cash_cap,
+    evaluate_sleeve_snapshot,
+    is_finite,
+)
 from npb2.daily_signal import (
     _load_dotenv,
     assert_fresh,
-    compute_signal_snapshot,
     fetch_closed_binance_daily,
     load_local_csv,
+    send_telegram_error,
     send_telegram_notification,
 )
+from npb2.state import append_csv_checked, load_state, process_lock, save_state
 
-# Balanced default: BTC 60% max + PAXG 40% max = 100% spot ceiling (0x leverage)
+WALLEX_MARKETS_URL = "https://api.wallex.ir/v1/markets"
+NOBITEX_USDT_OB_URL = "https://apiv2.nobitex.ir/v3/orderbook/USDTIRT"
+
 DUAL_PROFILES: dict[str, dict[str, float]] = {
     "defensive": {
         "btc_rb": 0.02, "btc_cap": 0.60,
@@ -60,10 +69,6 @@ DUAL_LEDGER_COLUMNS = [
 ]
 
 
-WALLEX_MARKETS_URL = "https://api.wallex.ir/v1/markets"
-NOBITEX_USDT_OB_URL = "https://apiv2.nobitex.ir/v3/orderbook/USDTIRT"
-
-
 def _normalize_to_toman(raw_price: float) -> float:
     """Convert Rial (IRR, ~2,935,000) to Toman (~293,500) automatically."""
     if raw_price <= 0:
@@ -74,15 +79,13 @@ def _normalize_to_toman(raw_price: float) -> float:
 def fetch_usdt_toman_rate(timeout: int = 8) -> float | None:
     """Read-only public fetch of live USDT/Toman median (Wallex + Nobitex).
 
-    Uses a direct connection (no VPN proxy) and never raises on network failure
-    so Toman lookup issues cannot block daily BTC/PAXG signals.
+    Uses a direct connection (no VPN proxy) and fails gracefully to None so
+    domestic FX outages never block BTC/PAXG trading signals.
     """
     rates: list[float] = []
-    # Bypass system/VPN proxy for domestic public endpoints
     direct_opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}))
 
-    # Source 1: Wallex public markets (USDTTMN in Toman)
     try:
         req = urllib.request.Request(
             WALLEX_MARKETS_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
@@ -94,7 +97,6 @@ def fetch_usdt_toman_rate(timeout: int = 8) -> float | None:
     except Exception:
         pass
 
-    # Source 2: Nobitex public orderbook (USDTIRT in Rial -> divided by 10)
     try:
         req = urllib.request.Request(
             NOBITEX_USDT_OB_URL, headers={"User-Agent": "npb2-dual-signal/0.6"}
@@ -129,6 +131,8 @@ def compute_dual_snapshot(
     current_btc_usdt: float = 0.0,
     current_paxg_usdt: float = 0.0,
     eval_date_utc=None,
+    last_rebalance_week: str | None = None,
+    net_deposited_usdt: float | None = None,
 ) -> dict:
     """Evaluate BTC and PAXG independently on shared total equity (spot-only, <=100%)."""
     if btc_max_weight + paxg_max_weight > 1.0 + 1e-9:
@@ -136,13 +140,13 @@ def compute_dual_snapshot(
             "btc_max_weight + paxg_max_weight must not exceed 1.0 (spot only).")
 
     values = (total_equity_usdt, current_btc_usdt, current_paxg_usdt)
-    if not all(0.0 <= v < float("inf") for v in values) or total_equity_usdt <= 0:
+    if not all(is_finite(v) and v >= 0.0 for v in values) or total_equity_usdt <= 0.0:
         raise ValueError(f"Invalid equity/position inputs: {values}")
     if current_btc_usdt + current_paxg_usdt > total_equity_usdt * 1.005:
         raise ValueError(
             "Positions exceed total equity (equity must include cash).")
 
-    btc_snap = compute_signal_snapshot(
+    btc_snap = evaluate_sleeve_snapshot(
         df=btc_df,
         profile_name=profile_name,
         hysteresis_band=0.02,
@@ -151,10 +155,12 @@ def compute_dual_snapshot(
         max_weight=btc_max_weight,
         min_order_usd=min_order_usd,
         total_equity_usdt=total_equity_usdt,
-        current_btc_notional_usdt=current_btc_usdt,
+        current_notional_usdt=current_btc_usdt,
         eval_date_utc=eval_date_utc,
+        last_rebalance_week=last_rebalance_week,
+        dust_usd=DUST_USD,
     )
-    paxg_snap = compute_signal_snapshot(
+    paxg_snap = evaluate_sleeve_snapshot(
         df=paxg_df,
         profile_name=profile_name,
         hysteresis_band=0.02,
@@ -163,33 +169,22 @@ def compute_dual_snapshot(
         max_weight=paxg_max_weight,
         min_order_usd=min_order_usd,
         total_equity_usdt=total_equity_usdt,
-        current_btc_notional_usdt=current_paxg_usdt,
+        current_notional_usdt=current_paxg_usdt,
         eval_date_utc=eval_date_utc,
+        last_rebalance_week=last_rebalance_week,
+        dust_usd=DUST_USD,
     )
     paxg_snap["action"] = _rename_action(paxg_snap["action"], "PAXG")
 
-    # Buys are limited to settled cash plus today's sells, as in the backtest
-    sleeves = (btc_snap, paxg_snap)
-    cash = max(0.0, total_equity_usdt - current_btc_usdt - current_paxg_usdt)
-    cash += sum(-s["delta_usdt"] *
-                0.995 for s in sleeves if s["delta_usdt"] < 0)
-    for s in sleeves:
-        want = s["delta_usdt"]
-        if want <= 0:
-            continue
-        got = min(want, int(cash * 0.993 * 100) / 100)  # fee/slippage headroom
-        if got < min_order_usd:
-            got = 0.0
-        if got < want:
-            s["skip_reason"] = f"cash limit: wanted ${want:.2f}, ordering ${got:.2f}"
-            s["target_btc_notional_usdt"] = round(
-                s["current_btc_notional_usdt"] + got, 2)
-            s["target_btc_weight"] = round(
-                s["target_btc_notional_usdt"] / total_equity_usdt, 4)
-            s["delta_usdt"] = got
-            if got == 0.0:
-                s["action"] = "SKIP_INSUFFICIENT_CASH"
-        cash -= got
+    # Enforce settled-cash + sell-proceeds constraint (BTC priority, matching backtest)
+    apply_dual_cash_cap(
+        btc_snap=btc_snap,
+        paxg_snap=paxg_snap,
+        total_equity_usdt=total_equity_usdt,
+        current_btc_usdt=current_btc_usdt,
+        current_paxg_usdt=current_paxg_usdt,
+        min_order_usd=min_order_usd,
+    )
 
     target_btc_usd = btc_snap["target_btc_notional_usdt"]
     target_paxg_usd = paxg_snap["target_btc_notional_usdt"]
@@ -211,16 +206,37 @@ def compute_dual_snapshot(
             execution_steps.append(
                 f"BUY  ${snap['delta_usdt']:,.2f} {ticker} ({snap['action']})"
             )
+    has_orders = bool(execution_steps)
     if not execution_steps:
         execution_steps.append("NO ORDERS TODAY — HOLD CURRENT ALLOCATION")
+
+    strategy_pnl_usdt = (
+        round(total_equity_usdt - net_deposited_usdt, 2)
+        if net_deposited_usdt is not None
+        else None
+    )
+    strategy_pnl_pct = (
+        round((strategy_pnl_usdt / net_deposited_usdt) * 100.0, 2)
+        if (strategy_pnl_usdt is not None and net_deposited_usdt and net_deposited_usdt > 0)
+        else None
+    )
 
     return {
         "run_utc": btc_snap["run_utc"],
         "candle_utc": min(
             btc_snap["last_closed_candle_utc"], paxg_snap["last_closed_candle_utc"]
         ),
+        "iso_week": btc_snap["iso_week"],
+        "rebalance_due": bool(btc_snap["rebalance_due"] or paxg_snap["rebalance_due"]),
+        "missed_monday_catchup": bool(
+            btc_snap["missed_monday_catchup"] or paxg_snap["missed_monday_catchup"]
+        ),
+        "has_orders": has_orders,
         "profile": profile_name,
         "total_equity_usdt": round(total_equity_usdt, 2),
+        "net_deposited_usdt": round(net_deposited_usdt, 2) if net_deposited_usdt is not None else None,
+        "strategy_pnl_usdt": strategy_pnl_usdt,
+        "strategy_pnl_pct": strategy_pnl_pct,
         "btc": btc_snap,
         "paxg": paxg_snap,
         "total_target_invested_usdt": round(total_target_invested, 2),
@@ -235,25 +251,37 @@ def format_dual_telegram(dual: dict, toman_rate: float | None = None) -> str:
     g = dual["paxg"]
     b_icon = "🟢 ACTIVE" if b["regime_active"] else "🟡 CASH"
     g_icon = "🟢 ACTIVE" if g["regime_active"] else "🟡 CASH"
+    hb_tag = "⚡ ORDERS DUE" if dual.get(
+        "has_orders") else "✅ HEARTBEAT (NO ORDERS)"
 
     lines = [
         f"<b>NPB-2 Dual-Sleeve Signal (BTC + Gold)</b> ({dual['candle_utc']})",
-        f"Profile: <code>{dual['profile'].upper()}</code> | Equity: <b>${dual['total_equity_usdt']:,.2f}</b>",
+        f"{hb_tag} | Profile: <code>{dual['profile'].upper()}</code> | Equity: <b>${dual['total_equity_usdt']:,.2f}</b>",
+    ]
+    if dual.get("strategy_pnl_usdt") is not None:
+        lines.append(
+            f"Net Deposited: ${dual['net_deposited_usdt']:,.2f} | "
+            f"Strategy P&amp;L: <b>${dual['strategy_pnl_usdt']:+,.2f} ({dual['strategy_pnl_pct']:+.2f}%)</b>"
+        )
+    if dual.get("missed_monday_catchup"):
+        lines.append("<i>Note: Running missed-Monday rebalance catch-up.</i>")
+
+    lines.extend([
         "",
         f"<b>1) BTCUSDT</b> ({b_icon} | Cap {b['max_weight']*100:.0f}%)",
         f"• Close: ${b['close_usdt']:,.2f} | EMA100: ${b['ema100_usdt']:,.2f}",
         f"• Bands: ${b['lower_band_usdt']:,.2f} — ${b['upper_band_usdt']:,.2f} | ATR: {b['atr_pct']:.2f}%",
-        f"• Action: <code>{b['action']}</code> | Delta: <b>${b['delta_usdt']:+,.2f}</b>",
+        f"• Action: <code>{html.escape(b['action'])}</code> | Delta: <b>${b['delta_usdt']:+,.2f}</b>",
         "",
         f"<b>2) PAXGUSDT (Gold)</b> ({g_icon} | Cap {g['max_weight']*100:.0f}%)",
         f"• Close: ${g['close_usdt']:,.2f} | EMA100: ${g['ema100_usdt']:,.2f}",
         f"• Bands: ${g['lower_band_usdt']:,.2f} — ${g['upper_band_usdt']:,.2f} | ATR: {g['atr_pct']:.2f}%",
-        f"• Action: <code>{g['action']}</code> | Delta: <b>${g['delta_usdt']:+,.2f}</b>",
+        f"• Action: <code>{html.escape(g['action'])}</code> | Delta: <b>${g['delta_usdt']:+,.2f}</b>",
         "",
         "<b>Portfolio Summary</b>",
         f"• Invested: <b>{dual['total_target_invested_pct']*100:.1f}%</b> "
         f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: <b>${dual['target_cash_usdt']:,.2f}</b>",
-    ]
+    ])
 
     for idx, step in enumerate(dual["execution_steps"], start=1):
         lines.append(f"• Step {idx}: <code>{html.escape(step)}</code>")
@@ -281,17 +309,12 @@ def append_dual_ledger(
     notes: str = "",
     force: bool = False,
 ) -> bool:
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    needs_header = not ledger_path.exists() or ledger_path.stat().st_size == 0
-    if not needs_header and not force:
-        with ledger_path.open("r", encoding="utf-8", newline="") as stream:
-            for existing in csv.DictReader(stream):
-                if existing.get("candle_utc") == dual["candle_utc"]:
-                    return False
-
     b, g = dual["btc"], dual["paxg"]
     eq_toman = round(dual["total_equity_usdt"] *
                      toman_rate, 0) if toman_rate else ""
+    combined_notes = "; ".join(
+        x for x in (notes.strip(), b.get("skip_reason", ""), g.get("skip_reason", "")) if x
+    )
     row = {
         "run_utc": dual["run_utc"],
         "candle_utc": dual["candle_utc"],
@@ -313,16 +336,11 @@ def append_dual_ledger(
         "target_cash_usdt": dual["target_cash_usdt"],
         "open_market_usdt_toman": toman_rate if toman_rate is not None else "",
         "total_equity_toman": eq_toman,
-        "notes": "; ".join(
-            x for x in (notes.strip(), b["skip_reason"], g["skip_reason"]) if x
-        ),
+        "notes": combined_notes,
     }
-    with ledger_path.open("a", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=DUAL_LEDGER_COLUMNS)
-        if needs_header:
-            writer.writeheader()
-        writer.writerow(row)
-    return True
+    return append_csv_checked(
+        ledger_path, DUAL_LEDGER_COLUMNS, row, dedup_col="candle_utc", force=force
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -330,12 +348,18 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Read-only daily dual-sleeve signal runner: BTCUSDT (60% cap) + PAXGUSDT Gold (40% cap)."
     )
-    parser.add_argument("--equity", type=float, required=True,
-                        help="Total portfolio equity in USDT.")
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=None,
+        help="Path to portfolio_state.json (recommended; auto-values holdings & tracks missed Mondays).",
+    )
+    parser.add_argument("--equity", type=float, default=None,
+                        help="Manual total equity in USDT.")
     parser.add_argument("--btc-value", type=float,
-                        default=0.0, help="Current BTC value in USDT.")
-    parser.add_argument("--paxg-value", type=float, default=0.0,
-                        help="Current PAXG (Gold) value in USDT.")
+                        default=0.0, help="Manual BTC value in USDT.")
+    parser.add_argument("--paxg-value", type=float,
+                        default=0.0, help="Manual PAXG value in USDT.")
     parser.add_argument(
         "--profile",
         choices=list(DUAL_PROFILES.keys()),
@@ -346,15 +370,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--paxg-risk-budget", type=float, default=None)
     parser.add_argument("--min-order-usd", type=float, default=10.0)
     parser.add_argument("--toman-rate", type=float, default=None)
-    parser.add_argument(
-        "--auto-toman",
-        action="store_true",
-        help="Automatically fetch live USDT/Toman median if --toman-rate is omitted.",
-    )
+    parser.add_argument("--auto-toman", action="store_true")
     parser.add_argument("--btc-csv", type=Path, default=None)
     parser.add_argument("--paxg-csv", type=Path, default=None)
     parser.add_argument("--ledger", type=Path,
                         default=Path("data/dry_run_ledger_dual.csv"))
+    parser.add_argument("--lock-file", type=Path,
+                        default=Path("data/.npb2_dual.lock"))
+    parser.add_argument("--no-lock", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--no-log", action="store_true")
     parser.add_argument("--telegram", action="store_true")
@@ -363,104 +386,175 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     proxy_url = args.proxy or os.environ.get("NPB2_PROXY")
-    p = DUAL_PROFILES[args.profile]
-    btc_rb = args.btc_risk_budget if args.btc_risk_budget is not None else p["btc_rb"]
-    paxg_rb = args.paxg_risk_budget if args.paxg_risk_budget is not None else p["paxg_rb"]
 
-    btc_df = (
-        load_local_csv(args.btc_csv)
-        if args.btc_csv
-        else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
-    )
-    paxg_df = (
-        load_local_csv(args.paxg_csv)
-        if args.paxg_csv
-        else fetch_closed_binance_daily("PAXGUSDT", proxy_url=proxy_url)
-    )
+    try:
+        if args.state is None and args.equity is None:
+            raise ValueError(
+                "Provide either --state data/portfolio_state.json or --equity <USDT>.")
 
-    if not args.btc_csv:
-        assert_fresh(btc_df, "BTCUSDT")
-    if not args.paxg_csv:
-        assert_fresh(paxg_df, "PAXGUSDT")
+        lock_ctx = nullcontext() if args.no_lock else process_lock(args.lock_file)
+        with lock_ctx:
+            # Fail fast on missing/corrupt state file before making network requests
+            state_obj = load_state(
+                args.state) if args.state is not None else None
 
-    dual = compute_dual_snapshot(
-        btc_df=btc_df,
-        paxg_df=paxg_df,
-        profile_name=args.profile,
-        btc_risk_budget=btc_rb,
-        btc_max_weight=p["btc_cap"],
-        paxg_risk_budget=paxg_rb,
-        paxg_max_weight=p["paxg_cap"],
-        min_order_usd=args.min_order_usd,
-        total_equity_usdt=args.equity,
-        current_btc_usdt=args.btc_value,
-        current_paxg_usdt=args.paxg_value,
-    )
+            p = DUAL_PROFILES[args.profile]
+            btc_rb = args.btc_risk_budget if args.btc_risk_budget is not None else p["btc_rb"]
+            paxg_rb = args.paxg_risk_budget if args.paxg_risk_budget is not None else p[
+                "paxg_rb"]
 
-    if args.toman_rate is None and args.auto_toman:
-        args.toman_rate = fetch_usdt_toman_rate()
-
-    logged = False
-    if not args.no_log:
-        logged = append_dual_ledger(
-            args.ledger, dual, args.toman_rate, args.notes, force=args.force
-        )
-
-    b, g = dual["btc"], dual["paxg"]
-    print("=" * 68)
-    print(
-        f" NPB-2 DUAL-SLEEVE SIGNAL [{dual['profile'].upper()}] | Closed Candle: {dual['candle_utc']}")
-    print("=" * 68)
-    print(
-        f" [1] BTCUSDT   | {'ACTIVE' if b['regime_active'] else 'CASH  '} "
-        f"| Close ${b['close_usdt']:,.2f} vs EMA100 ${b['ema100_usdt']:,.2f} "
-        f"(Bands ${b['lower_band_usdt']:,.0f}–${b['upper_band_usdt']:,.0f})"
-    )
-    print(
-        f"               | ATR {b['atr_pct']:.2f}% | Target {b['target_btc_weight']*100:.1f}% "
-        f"(${b['target_btc_notional_usdt']:,.2f}) | Action: {b['action']} | Delta: ${b['delta_usdt']:+,.2f}"
-    )
-    print("-" * 68)
-    print(
-        f" [2] PAXGUSDT  | {'ACTIVE' if g['regime_active'] else 'CASH  '} "
-        f"| Close ${g['close_usdt']:,.2f} vs EMA100 ${g['ema100_usdt']:,.2f} "
-        f"(Bands ${g['lower_band_usdt']:,.0f}–${g['upper_band_usdt']:,.0f})"
-    )
-    print(
-        f"     (Gold)    | ATR {g['atr_pct']:.2f}% | Target {g['target_btc_weight']*100:.1f}% "
-        f"(${g['target_btc_notional_usdt']:,.2f}) | Action: {g['action']} | Delta: ${g['delta_usdt']:+,.2f}"
-    )
-    print("-" * 68)
-    print(
-        f" PORTFOLIO     | Invested: {dual['total_target_invested_pct']*100:.1f}% "
-        f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: ${dual['target_cash_usdt']:,.2f} "
-        f"of ${dual['total_equity_usdt']:,.2f}"
-    )
-    for idx, step in enumerate(dual["execution_steps"], start=1):
-        print(f" ACTION {idx}      | >>> {step} <<<")
-    if args.toman_rate:
-        print(
-            f" TOMAN EQUITY  | {dual['total_equity_usdt'] * args.toman_rate:,.0f} Toman "
-            f"(@ {args.toman_rate:,.0f} T/USDT)"
-        )
-    print("=" * 68)
-    if not args.no_log:
-        print(
-            f"Logged to {args.ledger}" if logged else f"Skipped duplicate log for {dual['candle_utc']}")
-
-    if args.telegram:
-        token = os.environ.get("TELEGRAM_BOT_TOKEN")
-        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-        if not token or not chat_id:
-            print(
-                "ERROR: --telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.",
-                file=sys.stderr,
+            btc_df = (
+                load_local_csv(args.btc_csv)
+                if args.btc_csv
+                else fetch_closed_binance_daily("BTCUSDT", proxy_url=proxy_url)
             )
-            sys.exit(2)
-        send_telegram_notification(
-            format_dual_telegram(dual, args.toman_rate), token, chat_id, proxy_url=proxy_url
-        )
-        print("Telegram dual-sleeve notification sent.")
+            paxg_df = (
+                load_local_csv(args.paxg_csv)
+                if args.paxg_csv
+                else fetch_closed_binance_daily("PAXGUSDT", proxy_url=proxy_url)
+            )
+
+            if not args.btc_csv:
+                assert_fresh(btc_df, "BTCUSDT")
+            if not args.paxg_csv:
+                assert_fresh(paxg_df, "PAXGUSDT")
+
+            last_rebalance_week: str | None = None
+            net_deposited_usdt: float | None = None
+
+            if state_obj is not None:
+                mtm = state_obj.mark_to_market(
+                    btc_price=float(btc_df["close"].iloc[-1]),
+                    paxg_price=float(paxg_df["close"].iloc[-1]),
+                )
+                total_equity = mtm["total_equity_usdt"]
+                btc_val = mtm["btc_value_usdt"]
+                paxg_val = mtm["paxg_value_usdt"]
+                last_rebalance_week = state_obj.last_rebalance_week
+                net_deposited_usdt = mtm["net_deposited_usdt"]
+            else:
+                total_equity = float(args.equity)
+                btc_val = float(args.btc_value)
+                paxg_val = float(args.paxg_value)
+
+            dual = compute_dual_snapshot(
+                btc_df=btc_df,
+                paxg_df=paxg_df,
+                profile_name=args.profile,
+                btc_risk_budget=btc_rb,
+                btc_max_weight=p["btc_cap"],
+                paxg_risk_budget=paxg_rb,
+                paxg_max_weight=p["paxg_cap"],
+                min_order_usd=args.min_order_usd,
+                total_equity_usdt=total_equity,
+                current_btc_usdt=btc_val,
+                current_paxg_usdt=paxg_val,
+                last_rebalance_week=last_rebalance_week,
+                net_deposited_usdt=net_deposited_usdt,
+            )
+
+            # Mark weekly check done automatically if no orders were needed;
+            # if orders ARE due, `npb2-state fill` marks the week done once executed.
+            if (
+                state_obj is not None
+                and dual["rebalance_due"]
+                and not dual["has_orders"]
+                and state_obj.last_rebalance_week != dual["iso_week"]
+            ):
+                state_obj.last_rebalance_week = dual["iso_week"]
+                save_state(args.state, state_obj)
+
+            toman_rate = args.toman_rate
+            if toman_rate is None and args.auto_toman:
+                toman_rate = fetch_usdt_toman_rate()
+
+            logged = False
+            if not args.no_log:
+                logged = append_dual_ledger(
+                    args.ledger, dual, toman_rate, args.notes, force=args.force
+                )
+
+            b, g = dual["btc"], dual["paxg"]
+            print("=" * 68)
+            print(
+                f" NPB-2 DUAL-SLEEVE SIGNAL [{dual['profile'].upper()}] | Closed Candle: {dual['candle_utc']}"
+            )
+            print("=" * 68)
+            if dual["strategy_pnl_usdt"] is not None:
+                print(
+                    f" STATE P&L     | Net Deposited ${dual['net_deposited_usdt']:,.2f} "
+                    f"| Equity ${dual['total_equity_usdt']:,.2f} "
+                    f"| P&L ${dual['strategy_pnl_usdt']:+,.2f} ({dual['strategy_pnl_pct']:+.2f}%)"
+                )
+                print("-" * 68)
+            print(
+                f" [1] BTCUSDT   | {'ACTIVE' if b['regime_active'] else 'CASH  '} "
+                f"| Close ${b['close_usdt']:,.2f} vs EMA100 ${b['ema100_usdt']:,.2f} "
+                f"(Bands ${b['lower_band_usdt']:,.0f}–${b['upper_band_usdt']:,.0f})"
+            )
+            print(
+                f"               | ATR {b['atr_pct']:.2f}% | Target {b['target_btc_weight']*100:.1f}% "
+                f"(${b['target_btc_notional_usdt']:,.2f}) | Action: {b['action']} | Delta: ${b['delta_usdt']:+,.2f}"
+            )
+            print("-" * 68)
+            print(
+                f" [2] PAXGUSDT  | {'ACTIVE' if g['regime_active'] else 'CASH  '} "
+                f"| Close ${g['close_usdt']:,.2f} vs EMA100 ${g['ema100_usdt']:,.2f} "
+                f"(Bands ${g['lower_band_usdt']:,.0f}–${g['upper_band_usdt']:,.0f})"
+            )
+            print(
+                f"     (Gold)    | ATR {g['atr_pct']:.2f}% | Target {g['target_btc_weight']*100:.1f}% "
+                f"(${g['target_btc_notional_usdt']:,.2f}) | Action: {g['action']} | Delta: ${g['delta_usdt']:+,.2f}"
+            )
+            print("-" * 68)
+            print(
+                f" PORTFOLIO     | Invested: {dual['total_target_invested_pct']*100:.1f}% "
+                f"(${dual['total_target_invested_usdt']:,.2f}) | Cash: ${dual['target_cash_usdt']:,.2f} "
+                f"of ${dual['total_equity_usdt']:,.2f}"
+            )
+            for idx, step in enumerate(dual["execution_steps"], start=1):
+                print(f" ACTION {idx}      | >>> {step} <<<")
+            if b.get("skip_reason") or g.get("skip_reason"):
+                guards = [
+                    f"{lbl}: {s['skip_reason']}"
+                    for lbl, s in (("BTC", b), ("PAXG", g))
+                    if s.get("skip_reason")
+                ]
+                print(f" GUARD         | {' | '.join(guards)}")
+            if toman_rate:
+                print(
+                    f" TOMAN EQUITY  | {dual['total_equity_usdt'] * toman_rate:,.0f} Toman "
+                    f"(@ {toman_rate:,.0f} T/USDT)"
+                )
+            print("=" * 68)
+            if not args.no_log:
+                print(
+                    f"Logged to {args.ledger}"
+                    if logged
+                    else f"Skipped duplicate log for {dual['candle_utc']}"
+                )
+
+            if args.telegram:
+                token = os.environ.get("TELEGRAM_BOT_TOKEN")
+                chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+                if not token or not chat_id:
+                    raise RuntimeError(
+                        "--telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env or environment."
+                    )
+                if not args.no_log and not logged and not args.force:
+                    print(
+                        "Skipped duplicate Telegram alert (candle already processed; pass --force to resend)."
+                    )
+                else:
+                    send_telegram_notification(
+                        format_dual_telegram(dual, toman_rate), token, chat_id, proxy_url=proxy_url
+                    )
+                    print("Telegram dual-sleeve notification sent.")
+    except Exception as exc:
+        print(f"ERROR in npb2-dual-signal: {exc}", file=sys.stderr)
+        if args.telegram:
+            send_telegram_error("npb2-dual-signal", exc, proxy_url=proxy_url)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

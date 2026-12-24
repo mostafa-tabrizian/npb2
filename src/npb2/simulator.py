@@ -18,7 +18,7 @@ from npb2.execution import (
 )
 from npb2.metrics import PerformanceSummary, compute_metrics
 from npb2.signals import build_decision_frames
-
+from npb2.core_strategy import compute_hysteresis_regime
 
 @dataclass(frozen=True)
 class StrategyConfig:
@@ -68,34 +68,6 @@ def _bar_from_row(row: pd.Series) -> MarketBar:
         low=float(row["low"]),
         close=float(row["close"]),
     )
-
-
-def compute_hysteresis_regime(btc_dec: pd.DataFrame, band: float = 0.02) -> pd.Series:
-    """Compute causal stateful +/- band hysteresis regime over strictly prior-bar btc_dec.
-
-    - If Cash (False): flip Active only when close > (1 + band) * ema_100.
-    - If Active (True): flip Cash only when close < (1 - band) * ema_100.
-    - Inside [1 - band, 1 + band]: retain previous state (no-trade deadband).
-    Walking from the start of btc_dec carries exact state continuity across split boundaries.
-    """
-    if band < 0.0:
-        raise ValueError("band must be non-negative")
-    upper_mult = 1.0 + band
-    lower_mult = 1.0 - band
-    states: list[bool] = []
-    active = False
-    for close_val, ema_val in zip(btc_dec["close"], btc_dec["ema_100"]):
-        if not (_finite(close_val) and _finite(ema_val)):
-            active = False
-        else:
-            c = float(close_val)
-            e = float(ema_val)
-            if not active and c > e * upper_mult:
-                active = True
-            elif active and c < e * lower_mult:
-                active = False
-        states.append(active)
-    return pd.Series(states, index=btc_dec.index, dtype="bool")
 
 
 def _run_portfolio_rotation(
