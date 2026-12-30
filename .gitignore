@@ -14,3 +14,4 @@ results
 .env
 npb2_code_bundle
 *.zip
+data/portfolio_state.json

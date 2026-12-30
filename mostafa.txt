@@ -1,0 +1,27 @@
+daily_signal.py run once a day after 00:05 UTC during dry-run/live operation
+
+npb2-dual-signal --equity 100 --btc-value 0 --paxg-value 0 --profile balanced --auto-toman --telegram
+
+
+GOLD:
+
+خرید سهام طلا از (عیار)
+
+3rd SLEEVE: (+2000$)
+S&P 500, Oil or COPPER
+
+BACKTEST:
+
+npb2-backtest --split dev --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04
+npb2-backtest --split oos --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04
+npb2-backtest --split lockbox --unlock-lockbox-i-accept-final-test --risk-budget 0.04 --max-weight 0.60 --output-dir results/rb04
+npb2-dual-backtest --split full --initial-capital 159 --output-dir results/claude-1224
+
+DEPOSIT:
+
+npb2-state deposit --amount 51.45 --toman 15000000 --notes "month1_payday"
+
+
+ORDER:
+
+npb2-state fill --symbol BTCUSDT --side BUY --qty ... --price ... --fee ... --signal-price ...
